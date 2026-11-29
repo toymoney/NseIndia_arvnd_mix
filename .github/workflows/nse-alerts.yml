@@ -2,6 +2,10 @@ name: NSE Gainers + Arvind Watch
 
 on:
   workflow_dispatch:
+    inputs:
+      test_mode:
+        description: "1 = run one test cycle now (ignores market hours)"
+        default: "0"
 
 jobs:
   run:
@@ -18,3 +22,4 @@ jobs:
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FORCE: ${{ github.event.inputs.test_mode }}
