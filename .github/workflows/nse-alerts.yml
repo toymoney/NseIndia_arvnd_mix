@@ -23,3 +23,9 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           FORCE: ${{ github.event.inputs.test_mode }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: moneycontrol-debug
+          path: debug_moneycontrol.html
+          if-no-files-found: ignore
