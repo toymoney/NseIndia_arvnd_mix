@@ -5,6 +5,7 @@ TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 GROUP, TOP_N, POLL = "FOSec", 10, 60
 PROFILE = "https://mmb.moneycontrol.com/arvind151-user-profile-617276696e64313531.html"
+FORCE = os.environ.get("FORCE") == "1"
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 START = time.time()
@@ -176,12 +177,12 @@ def poll_arvind():
 
 # ---------- main loop ----------
 while True:
-    if hm() >= (15, 30) or time.time() - START > MAX_RUNTIME:
+    if (not FORCE and hm() >= (15, 30)) or time.time() - START > MAX_RUNTIME:
         send("⏹ Watch stopped (market closed or job time limit)."); break
     try: poll_arvind()
     except Exception as e: print("arvind failed:", type(e).__name__, e)
 
-    if hm() >= (9, 20):
+    if FORCE or hm() >= (9, 20):
         try:
             s = nse_session()
             rows, hot = gainers(s), active_value(s)
@@ -209,4 +210,6 @@ while True:
                 out.append(f"\n📈 {breadth(s)}"); send("\n".join(out)); summary_done = True
         except Exception as e:
             print("nse failed:", type(e).__name__, e)
-    time.sleep(POLL)
+    if FORCE:
+    send("✅ Test cycle finished"); break
+time.sleep(POLL)
