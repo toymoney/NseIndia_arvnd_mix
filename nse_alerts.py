@@ -102,59 +102,91 @@ def breadth(s):
 
 # ---------- Moneycontrol fetch ----------
 use_browser = False
+last_html = ""
 
 
 def fetch_with_browser():
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
         b = p.chromium.launch()
-        pg = b.new_page(user_agent=UA, locale="en-IN")
-        pg.goto(PROFILE, wait_until="networkidle", timeout=45000)
+        ctx = b.new_context(user_agent=UA, locale="en-IN", viewport={"width": 1366, "height": 900})
+        pg = ctx.new_page()
+        # skip images/fonts/media so the page settles faster
+        pg.route("**/*", lambda route: route.abort()
+                 if route.request.resource_type in ("image", "media", "font") else route.continue_())
+        pg.goto(PROFILE, wait_until="domcontentloaded", timeout=60000)
+        try:
+            pg.wait_for_function("document.body && document.body.innerText.includes('Follow Post')",
+                                 timeout=25000)
+        except Exception:
+            pg.wait_for_timeout(5000)
         html = pg.content()
         b.close()
     return html
 
 
 def fetch_profile():
-    global use_browser
+    global use_browser, last_html
     if not use_browser:
         try:
             r = requests.get(PROFILE, headers=BROWSER_H, timeout=20)
-            print("plain request status:", r.status_code)
-            if r.status_code == 200 and TIME_RE.search(r.text):
+            print("plain request status:", r.status_code, "len:", len(r.text))
+            last_html = r.text
+            if r.status_code == 200 and parse_posts(r.text):
                 return r.text
         except Exception as e:
             print("plain request failed:", type(e).__name__)
         use_browser = True
         print("switching to headless browser for Moneycontrol")
-    return fetch_with_browser()
+    last_html = fetch_with_browser()
+    return last_html
 
 
 def parse_posts(html):
-    soup, posts, keys = BeautifulSoup(html, "html.parser"), [], set()
-    for el in soup.find_all(string=TIME_RE):
-        node = el.parent
-        for _ in range(8):
-            if "Follow Post" in node.get_text():
-                break
-            node = node.parent
-        lines = [l.strip() for l in node.get_text("\n").split("\n") if l.strip()]
-        ti = next((i for i, l in enumerate(lines) if TIME_RE.search(l)), None)
-        if ti is None:
+    """Line-based parser: works even if time and date sit in separate elements."""
+    soup = BeautifulSoup(html, "html.parser")
+    for t in soup(["script", "style", "noscript"]):
+        t.decompose()
+    lines = [l.strip() for l in soup.get_text("\n").split("\n") if l.strip()]
+    posts, keys = [], set()
+    for i, l in enumerate(lines):
+        m = TIME_RE.search(l)
+        body_from = i + 1
+        if not m and i + 1 < len(lines):
+            m = TIME_RE.search(l + " " + lines[i + 1])
+            body_from = i + 2
+            if m and not re.search(r"\d{1,2}:\d{2}\s*[AP]M", l):
+                m = None
+        if not m:
             continue
-        m = TIME_RE.search(lines[ti])
-        body = []
-        for l in lines[ti + 1:]:
-            if l == "Share":
+        stock = ""
+        for j in range(i - 1, max(i - 8, -1), -1):
+            if lines[j] == "Follow" and j > 0:
+                stock = lines[j - 1]
                 break
-            body.append(l)
-        post = {"stock": lines[0], "time": m.group(1), "date": f"{m.group(2)} {int(m.group(3))}",
+        if not stock:
+            continue
+        body = []
+        for x in lines[body_from:]:
+            if x in ("Share", "Follow Post"):
+                break
+            body.append(x)
+        post = {"stock": stock, "time": m.group(1), "date": f"{m.group(2)} {int(m.group(3))}",
                 "text": " ".join(body)}
         k = (post["stock"], post["time"], post["date"], post["text"][:60])
         if k not in keys:
             keys.add(k)
             posts.append(post)
     return posts   # page order = newest first
+
+
+def debug_info(html):
+    soup = BeautifulSoup(html or "", "html.parser")
+    for t in soup(["script", "style", "noscript"]):
+        t.decompose()
+    txt = " ".join(soup.get_text(" ").split())
+    return (f"html_len={len(html or '')} follow_post={txt.count('Follow Post')} "
+            f"platinum={txt.count('Platinum')} text_start={txt[:250]!r}")
 
 
 def norm(s):
@@ -197,7 +229,7 @@ def poll_arvind():
     posts = parse_posts(fetch_profile())
     if not posts:
         if not arvind_ready:
-            send("⚠️ Arvind watcher: no posts parsed (Moneycontrol may be blocking this server).")
+            send("⚠️ Arvind watcher: no posts parsed.\n" + debug_info(last_html)[:700])
         arvind_ready = True
         return
     if not arvind_ready:
@@ -258,6 +290,7 @@ def poll_nse():
 
 # ---------- main loop ----------
 def main():
+    global arvind_ready
     while True:
         market_over = hm() >= (15, 30) and not FORCE
         if market_over or time.time() - START > MAX_RUNTIME:
@@ -268,6 +301,12 @@ def main():
             poll_arvind()
         except Exception as e:
             print("arvind failed:", type(e).__name__, e)
+            if not arvind_ready:
+                arvind_ready = True
+                send(f"⚠️ Arvind fetch failed: {type(e).__name__}\n{debug_info(last_html)[:600]}")
+        if FORCE and last_html:
+            with open("debug_moneycontrol.html", "w", encoding="utf-8") as f:
+                f.write(last_html)
 
         if FORCE or hm() >= (9, 20):
             try:
