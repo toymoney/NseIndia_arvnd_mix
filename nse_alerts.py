@@ -210,6 +210,7 @@ while True:
                 out.append(f"\n📈 {breadth(s)}"); send("\n".join(out)); summary_done = True
         except Exception as e:
             print("nse failed:", type(e).__name__, e)
-    if FORCE:
-    send("✅ Test cycle finished"); break
-time.sleep(POLL)
+        if FORCE:
+        send("✅ Test cycle finished")
+        break
+    time.sleep(POLL)
