@@ -103,45 +103,46 @@ def breadth(s):
 
 
 # ---------- Moneycontrol fetch ----------
-use_browser = False
 last_html = ""
+_pw = _browser = _page = None
 
 
-def fetch_with_browser():
-    from playwright.sync_api import sync_playwright
-    with sync_playwright() as p:
-        b = p.chromium.launch()
-        ctx = b.new_context(user_agent=UA, locale="en-IN", viewport={"width": 1366, "height": 900})
-        pg = ctx.new_page()
-        # skip images/fonts/media so the page settles faster
-        pg.route("**/*", lambda route: route.abort()
-                 if route.request.resource_type in ("image", "media", "font") else route.continue_())
-        pg.goto(PROFILE, wait_until="domcontentloaded", timeout=60000)
-        try:
-            pg.wait_for_function("document.body && document.body.innerText.includes('Follow Post')",
-                                 timeout=25000)
-        except Exception:
-            pg.wait_for_timeout(5000)
-        html = pg.content()
-        b.close()
-    return html
+def close_browser():
+    global _pw, _browser, _page
+    try:
+        if _browser:
+            _browser.close()
+        if _pw:
+            _pw.stop()
+    except Exception:
+        pass
+    _pw = _browser = _page = None
 
 
 def fetch_profile():
-    global use_browser, last_html
-    if not use_browser:
+    """keep ONE headless browser open and reload the profile each poll (always the live page)"""
+    global _pw, _browser, _page
+    from playwright.sync_api import sync_playwright
+    try:
+        if _page is None:
+            _pw = sync_playwright().start()
+            _browser = _pw.chromium.launch()
+            ctx = _browser.new_context(user_agent=UA, locale="en-IN", viewport={"width": 1366, "height": 900})
+            _page = ctx.new_page()
+            _page.route("**/*", lambda route: route.abort()
+                        if route.request.resource_type in ("image", "media", "font") else route.continue_())
+            _page.goto(PROFILE, wait_until="domcontentloaded", timeout=60000)
+        else:
+            _page.reload(wait_until="domcontentloaded", timeout=60000)
         try:
-            r = requests.get(PROFILE, headers=BROWSER_H, timeout=20)
-            print("plain request status:", r.status_code, "len:", len(r.text))
-            last_html = r.text
-            if r.status_code == 200 and parse_posts(r.text):
-                return r.text
-        except Exception as e:
-            print("plain request failed:", type(e).__name__)
-        use_browser = True
-        print("switching to headless browser for Moneycontrol")
-    last_html = fetch_with_browser()
-    return last_html
+            _page.wait_for_function("document.body && document.body.innerText.includes('Follow Post')",
+                                    timeout=25000)
+        except Exception:
+            _page.wait_for_timeout(5000)
+        return _page.content()
+    except Exception:
+        close_browser()      # next poll starts a fresh browser
+        raise
 
 
 def parse_posts(html):
@@ -166,8 +167,20 @@ def parse_posts(html):
             if lines[j] == "Follow" and j > 0:
                 stock = lines[j - 1]
                 break
-        if not stock:
+        window = lines[body_from: body_from + 40]
+        if not any(x in ("Share", "Follow Post") for x in window):
             continue
+        if not stock:
+            for j in range(i - 1, max(i - 8, -1), -1):
+                if lines[j].lower() == "arvind151":
+                    k = j - 1
+                    while k >= 0 and re.match(r"^(NSE|BSE)\s*:", lines[k]):
+                        k -= 1
+                    if k >= 0 and lines[k] != "Follow":
+                        stock = lines[k]
+                    break
+        if not stock:
+            stock = "(stock not detected)"
         body = []
         for x in lines[body_from:]:
             if x in ("Share", "Follow Post"):
@@ -388,7 +401,7 @@ def poll_orders():
 # ---------- state ----------
 seen_posts, arvind_today = set(), {}
 seen_top, current, last, hot = {}, set(), {}, set()
-rows, started, bumper_sent, summary_done, arvind_ready = [], False, set(), False, False
+rows, started, bumper_sent, summary_done = [], False, set(), False
 today = f"{now():%b} {now().day}"
 
 
@@ -411,20 +424,35 @@ def bumper_check():
                      f"Check the chart and set a stop-loss before any trade.")
 
 
+arvind_base, arvind_fail, arvind_warn_at, arvind_last = False, 0, 0.0, "none yet"
+
+
 def poll_arvind():
-    global arvind_ready
-    posts = parse_posts(fetch_profile())
-    if not posts:
-        if not arvind_ready:
-            send("⚠️ Arvind watcher: no posts parsed.\n" + debug_info(last_html)[:700])
-        arvind_ready = True
+    global arvind_base, arvind_fail, arvind_warn_at, arvind_last, last_html
+    try:
+        last_html = fetch_profile()
+        posts = parse_posts(last_html)
+        if not posts:
+            raise ValueError("no posts parsed")
+    except Exception as e:
+        arvind_fail += 1
+        print("arvind poll failed:", type(e).__name__, e, "| consecutive:", arvind_fail)
+        if (FORCE or arvind_fail >= 3) and time.time() - arvind_warn_at > 1800:
+            arvind_warn_at = time.time()
+            send(f"⚠️ Arvind watcher failing ({arvind_fail}x): {type(e).__name__} {str(e)[:120]}\n"
+                 + debug_info(last_html)[:500])
         return
-    if not arvind_ready:
-        p = posts[0]
-        send(f"👤 Arvind151 latest comment\nStock: {p['stock']}\nTime: {p['time']} {p['date']}\n💬 {p['text'][:500]}")
-        arvind_ready = True
+    if arvind_fail >= 3:
+        send("✅ Arvind watcher recovered")
+    arvind_fail = 0
+    top = posts[0]
+    arvind_last = f"{top['stock']} @ {top['time']} {top['date']}"
+    print(f"arvind poll ok: {len(posts)} posts, top = {arvind_last}")
+    if not arvind_base:
+        send(f"👤 Arvind151 latest comment\nStock: {top['stock']}\nTime: {top['time']} {top['date']}\n💬 {top['text'][:500]}")
         for q in posts:
             seen_posts.add((q["stock"], q["time"], q["date"], q["text"][:60]))
+        arvind_base = True
     else:
         for p in reversed(posts):
             k = (p["stock"], p["time"], p["date"], p["text"][:60])
@@ -451,7 +479,7 @@ def poll_nse():
     if not started:
         lines = [f"{x['symbol']}  {x['ltp']}  (+{x['perChange']}%){tag(x)}" for x in rows]
         send(f"🟢 Top {TOP_N} Gainers ({GROUP}) {now():%H:%M}\n" + "\n".join(lines)
-             + f"\n\n📈 {breadth(s)}\n💰 = also in top by traded value")
+             + f"\n\n📈 {breadth(s)}\n💰 = also in top by traded value\n👤 Arvind latest seen: {arvind_last}")
         for x in rows:
             seen_top[x["symbol"]] = (f"{now():%H:%M}", x["ltp"])
         current = syms
@@ -477,7 +505,6 @@ def poll_nse():
 
 # ---------- main loop ----------
 def main():
-    global arvind_ready
     while True:
         market_over = hm() >= END_AT and not FORCE
         if market_over or time.time() - START > MAX_RUNTIME:
@@ -488,10 +515,7 @@ def main():
             if not ORDERS_ONLY:
                 poll_arvind()
         except Exception as e:
-            print("arvind failed:", type(e).__name__, e)
-            if not arvind_ready:
-                arvind_ready = True
-                send(f"⚠️ Arvind fetch failed: {type(e).__name__}\n{debug_info(last_html)[:600]}")
+            print("arvind crashed:", type(e).__name__, e)
         if FORCE and last_html:
             with open("debug_moneycontrol.html", "w", encoding="utf-8") as f:
                 f.write(last_html)
