@@ -212,6 +212,80 @@ VAL_RE = re.compile(r"(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d+)?)\s*(?:Crores?|Cr)\b"
 order_seen, order_today, order_ready = set(), {}, False
 
 
+# ---------- PDF reading (order value, client, timeline) ----------
+AMT_RE = re.compile(
+    r"(Rs\.?|INR|₹|USD|US\$|\$)\s*([\d,]+(?:\.\d+)?)\s*"
+    r"(crores?|crs?\b\.?|lakhs?|lacs?|million|mn\b|billion|bn\b)", re.I)
+CAP_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*(MWp|MWh|MW|GWh|GW|KW|MVA)\b", re.I)
+DUR_RE = re.compile(r"(\d+\s*(?:months?|years?|days?)\b|FY\s?\d{2,4}\s*[-–]\s*\d{2,4}|"
+                    r"financial year\s*\d{4}\s*[-–]\s*\d{2,4})", re.I)
+ORG_RE = re.compile(r"(?:from|by|awarded by|received from)\s+([A-Z][A-Za-z&.()' ,-]{3,90}?"
+                    r"(?:Limited|Ltd\.?|Corporation|Authority|Board|Government|Department|Ministry|NHAI|ONGC)(?: of India)?\)?)")
+
+
+def pdf_text(url):
+    """download the filing PDF from NSE's archive host and return its text ('' if not possible)"""
+    try:
+        url = (url or "").replace("nseindia.in", "nseindia.com")
+        if not url.startswith("https://nsearchives.nseindia.com/"):
+            return ""
+        r = requests.get(url, headers={"User-Agent": UA, "Referer": "https://www.nseindia.com/"}, timeout=25)
+        if r.status_code != 200 or len(r.content) > 8_000_000:
+            return ""
+        from pypdf import PdfReader
+        import io
+        rd = PdfReader(io.BytesIO(r.content))
+        return "\n".join((p.extract_text() or "") for p in rd.pages[:8])
+    except Exception as e:
+        print("pdf failed:", type(e).__name__)
+        return ""
+
+
+def parse_filing(text):
+    """pull order values, capacity, client and timeline out of the filing text"""
+    flat = " ".join(text.split())
+    out = {"inr_cr": [], "usd_m": [], "gst": False, "cap": None, "client": None, "when": None}
+    seen = set()
+    for m in AMT_RE.finditer(flat):
+        cur, num, unit = m.group(1).upper(), float(m.group(2).replace(",", "")), m.group(3).lower()
+        if cur in ("RS", "RS.", "INR", "₹"):
+            if unit.startswith(("cr", "crs")): v = num
+            elif unit.startswith(("lakh", "lac")): v = num / 100
+            elif unit.startswith(("million", "mn")): v = num / 10
+            else: v = num * 100                      # billion
+            key = round(v, 2)
+            if key not in seen:
+                seen.add(key); out["inr_cr"].append(v)
+            if "gst" in flat[m.end(): m.end() + 40].lower():
+                out["gst"] = True
+        else:
+            v = num if unit.startswith(("million", "mn")) else (num * 1000 if unit.startswith(("billion", "bn")) else None)
+            if v and ("usd", round(v, 2)) not in seen:
+                seen.add(("usd", round(v, 2))); out["usd_m"].append(v)
+    c = CAP_RE.search(flat)
+    if c:
+        out["cap"] = f"{c.group(1)} {c.group(2)}"
+    low = flat.lower()
+    i = low.find("time period")
+    seg = flat[i: i + 300] if i >= 0 else ""
+    d = DUR_RE.search(seg)
+    if d:
+        tail = seg[d.start(): d.start() + 90]
+        out["when"] = re.sub(r"\s+\d$", "", re.split(r"Broad consideration|Whether", tail)[0].strip(" .;,"))
+    o = ORG_RE.search(flat)
+    if o:
+        out["client"] = o.group(1).replace('"', "").strip(" ,.")
+    j = low.find("entity awarding")
+    if j >= 0 and not out["client"]:
+        seg = flat[j + 15: j + 200]
+        k = re.search(r"(?:\)|;)\s*([A-Z][^.]{4,80}?)\s+(?:Significant|Whether|2\b)", seg)
+        if k:
+            out["client"] = k.group(1).replace('"', "").strip(" ,.")
+    if out["client"]:
+        out["client"] = out["client"].replace('"', "").replace("\u201c", "").replace("\u201d", "")
+    return out
+
+
 def mcap_info(s, sym):
     """returns (market cap in Rs Cr, last price, % change) or None"""
     try:
@@ -227,23 +301,41 @@ def mcap_info(s, sym):
 def order_msg(s, x):
     sym = x.get("symbol", "?")
     text = x.get("attchmntText", "") or ""
-    m = VAL_RE.search(text)
-    val = float(m.group(1).replace(",", "")) if m else None
-    info = mcap_info(s, sym)
-    lines = [f"🏗 ORDER WIN: {sym}", f"🕒 Filed: {x.get('an_dt', '?')}"]
-    lines.append(f"💰 Order value: ₹{val:,.2f} Cr" if val else "💰 Order value: not in text (open the PDF)")
-    if info:
-        mc, price, pc = info
-        lines.append(f"📊 Price now: {price} ({pc}% today) | Market cap: ₹{mc:,.0f} Cr")
+    doc = pdf_text(x.get("attchmntFile"))
+    info = parse_filing(doc + "\n" + text) if (doc or text) else None
+    scanned = not doc.strip()
+    vals = info["inr_cr"] if info else []
+    val = max(vals) if vals else None
+    quote = mcap_info(s, sym)
+
+    L = [f"🏗 ORDER WIN: {sym}", f"🕒 Filed: {x.get('an_dt', '?')}"]
+    if info and info["client"]:
+        L.append(f"👤 Client: {info['client']}")
+    if val:
+        extra = " (incl. GST)" if info["gst"] else ""
+        more = f"  [other amounts in filing: {', '.join(f'₹{v:,.2f}' for v in vals if v != val)} Cr]" if len(vals) > 1 else ""
+        L.append(f"💰 Order value: ₹{val:,.2f} Cr{extra}{more}")
+    elif info and info["usd_m"]:
+        L.append(f"💰 Order value: US${max(info['usd_m']):,.1f} million (not converted)")
+    else:
+        why = "PDF has no readable text, open it" if scanned else "company has not stated a value in the filing"
+        L.append(f"💰 Order value: not disclosed ({why})")
+    if info and info["cap"]:
+        L.append(f"⚡ Size: {info['cap']}")
+    if info and info["when"]:
+        L.append(f"⏳ Timeline: {info['when']}")
+    if quote:
+        mc, price, pc = quote
+        L.append(f"📊 Price now: {price} ({pc}% today) | Market cap: ₹{mc:,.0f} Cr")
         if val:
             pct = val / mc * 100
             tag = "🔥 BIG for its size" if pct >= 10 else ("👍 meaningful" if pct >= 3 else "😐 small vs market cap")
-            lines.append(f"📐 Order = {pct:.1f}% of market cap  {tag}")
-    lines.append(f"📝 {text[:350]}")
+            L.append(f"📐 Order = {pct:.1f}% of market cap  {tag}")
+    L.append(f"📝 {text[:300]}")
     if x.get("attchmntFile"):
-        lines.append(f"📎 {x['attchmntFile']}")
-    lines.append("⚠️ Check order size vs revenue, client and margins. Order value may include GST.")
-    return sym, "\n".join(lines)
+        L.append("📎 " + x["attchmntFile"].replace("nseindia.in", "nseindia.com"))
+    L.append("⚠️ Auto-read from the filing, so verify in the PDF. Value may include GST.")
+    return sym, "\n".join(L)
 
 
 def last_close():
