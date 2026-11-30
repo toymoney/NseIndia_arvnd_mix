@@ -145,6 +145,38 @@ def fetch_profile():
         raise
 
 
+NOISE_RE = re.compile(r"^(?:[+\-]?[\d,.]+\s*%?|\(?[+\-]?[\d,.]+%\)?|(?:NSE|BSE)\b.*|[:|•·\-]+|Follow|Following|"
+                      r"[A-Za-z]+ Member)$", re.I)
+ENDS = ("share", "follow post", "offensive", "reply_all", "reply")
+
+
+def pick_stock(lines, i):
+    """stock name = first real text line above the username, skipping price / % / NSE / Follow lines"""
+    for j in range(i - 1, max(i - 12, -1), -1):
+        if lines[j].lower().startswith("arvind151"):
+            k = j - 1
+            while k >= 0 and k > j - 8 and NOISE_RE.match(lines[k]):
+                k -= 1
+            if k >= 0 and not NOISE_RE.match(lines[k]):
+                return lines[k]
+            break
+    for j in range(i - 1, max(i - 12, -1), -1):          # older layout: name sits above the Follow button
+        if lines[j] == "Follow" and j > 0 and not NOISE_RE.match(lines[j - 1]):
+            return lines[j - 1]
+    return ""
+
+
+def post_ts(p):
+    try:
+        t = datetime.datetime.strptime(f"{p['date']} {now().year} {p['time'].upper().replace(' ', '')}",
+                                       "%b %d %Y %I:%M%p").replace(tzinfo=IST)
+        if t > now() + datetime.timedelta(days=2):
+            t = t.replace(year=t.year - 1)
+        return t
+    except Exception:
+        return None
+
+
 def parse_posts(html):
     """Line-based parser: works even if time and date sit in separate elements."""
     soup = BeautifulSoup(html, "html.parser")
@@ -162,37 +194,29 @@ def parse_posts(html):
                 m = None
         if not m:
             continue
-        stock = ""
-        for j in range(i - 1, max(i - 8, -1), -1):
-            if lines[j] == "Follow" and j > 0:
-                stock = lines[j - 1]
-                break
         window = lines[body_from: body_from + 40]
-        if not any(x in ("Share", "Follow Post") for x in window):
+        if not any(x.lower() in ENDS or "reply_all" in x.lower() for x in window):
             continue
-        if not stock:
-            for j in range(i - 1, max(i - 8, -1), -1):
-                if lines[j].lower() == "arvind151":
-                    k = j - 1
-                    while k >= 0 and re.match(r"^(NSE|BSE)\s*:", lines[k]):
-                        k -= 1
-                    if k >= 0 and lines[k] != "Follow":
-                        stock = lines[k]
-                    break
-        if not stock:
-            stock = "(stock not detected)"
+        stock = pick_stock(lines, i) or "(stock not detected)"
         body = []
         for x in lines[body_from:]:
-            if x in ("Share", "Follow Post"):
+            xl = x.lower()
+            if xl in ENDS or xl.startswith("reply_all"):
+                break
+            if " reply_all" in xl:
+                body.append(x[: xl.index(" reply_all")])
                 break
             body.append(x)
-        post = {"stock": stock, "time": m.group(1), "date": f"{m.group(2)} {int(m.group(3))}",
-                "text": " ".join(body)}
+        text = " ".join(" ".join(body).split())          # collapse the double spaces
+        post = {"stock": stock, "time": m.group(1), "date": f"{m.group(2)} {int(m.group(3))}", "text": text}
+        post["ts"] = post_ts(post)
         k = (post["stock"], post["time"], post["date"], post["text"][:60])
         if k not in keys:
             keys.add(k)
             posts.append(post)
-    return posts   # page order = newest first
+    if all(p["ts"] for p in posts):
+        posts.sort(key=lambda p: p["ts"], reverse=True)    # newest first, whatever order the page uses
+    return posts
 
 
 def debug_info(html):
@@ -459,6 +483,8 @@ def poll_arvind():
             if k in seen_posts:
                 continue
             seen_posts.add(k)
+            if p["date"] != today:
+                continue                       # old comment that just appeared on the page: no alert
             send(f"👤 Arvind151 NEW comment\nStock: {p['stock']}\nTime: {p['time']} {p['date']}\n💬 {p['text'][:500]}")
     for p in posts:
         if p["date"] == today:
