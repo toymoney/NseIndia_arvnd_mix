@@ -4,6 +4,8 @@ from bs4 import BeautifulSoup
 TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 FORCE = os.environ.get("FORCE") == "1"      # 1 = single test cycle, ignores market hours
+ORDERS_ONLY = os.environ.get("ORDERS_ONLY") == "1"   # evening mode: only order filings
+END_AT = tuple(int(v) for v in (os.environ.get("END_AT") or "15:30").split(":"))
 GROUP, TOP_N, POLL = "FOSec", 10, 60
 PROFILE = "https://mmb.moneycontrol.com/arvind151-user-profile-617276696e64313531.html"
 
@@ -204,6 +206,93 @@ def same_stock(sym, name):
     return difflib.SequenceMatcher(None, a, b).ratio() > 0.8
 
 
+# ---------- Order-win watcher (NSE corporate announcements) ----------
+ORDER_WORDS = ("bagging", "receiving of order")
+VAL_RE = re.compile(r"(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d+)?)\s*(?:Crores?|Cr)\b", re.I)
+order_seen, order_today, order_ready = set(), {}, False
+
+
+def mcap_info(s, sym):
+    """returns (market cap in Rs Cr, last price, % change) or None"""
+    try:
+        d = nse_get(s, "quote-equity?symbol=" + requests.utils.quote(sym))
+        price = float(d["priceInfo"]["lastPrice"])
+        pc = d["priceInfo"].get("pChange")
+        shares = float(d["securityInfo"]["issuedSize"])
+        return price * shares / 1e7, price, pc
+    except Exception:
+        return None
+
+
+def order_msg(s, x):
+    sym = x.get("symbol", "?")
+    text = x.get("attchmntText", "") or ""
+    m = VAL_RE.search(text)
+    val = float(m.group(1).replace(",", "")) if m else None
+    info = mcap_info(s, sym)
+    lines = [f"🏗 ORDER WIN: {sym}", f"🕒 Filed: {x.get('an_dt', '?')}"]
+    lines.append(f"💰 Order value: ₹{val:,.2f} Cr" if val else "💰 Order value: not in text (open the PDF)")
+    if info:
+        mc, price, pc = info
+        lines.append(f"📊 Price now: {price} ({pc}% today) | Market cap: ₹{mc:,.0f} Cr")
+        if val:
+            pct = val / mc * 100
+            tag = "🔥 BIG for its size" if pct >= 10 else ("👍 meaningful" if pct >= 3 else "😐 small vs market cap")
+            lines.append(f"📐 Order = {pct:.1f}% of market cap  {tag}")
+    lines.append(f"📝 {text[:350]}")
+    if x.get("attchmntFile"):
+        lines.append(f"📎 {x['attchmntFile']}")
+    lines.append("⚠️ Check order size vs revenue, client and margins. Order value may include GST.")
+    return sym, "\n".join(lines)
+
+
+def last_close():
+    """most recent weekday 15:30 IST that has already passed"""
+    d = now().replace(hour=15, minute=30, second=0, microsecond=0)
+    if d > now():
+        d -= datetime.timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= datetime.timedelta(days=1)
+    return d
+
+
+def filed_at(x):
+    try:
+        return datetime.datetime.strptime(x.get("an_dt", ""), "%d-%b-%Y %H:%M:%S").replace(tzinfo=IST)
+    except Exception:
+        return None
+
+
+def poll_orders():
+    global order_ready
+    s = nse_session()
+    data = nse_get(s, "corporate-announcements?index=equities")
+    if isinstance(data, dict):
+        data = data.get("data", [])
+    items = [x for x in data if any(w in (x.get("desc") or "").lower() for w in ORDER_WORDS)]
+    new = []
+    for x in items:
+        k = (x.get("symbol"), x.get("an_dt"), x.get("desc"))
+        if k not in order_seen:
+            order_seen.add(k)
+            new.append(x)
+    if not order_ready:
+        order_ready = True
+        if FORCE:
+            new = new[:3]
+            send(f"ℹ️ Order watcher OK: {len(items)} order filings in current NSE feed.")
+        else:
+            # catch-up: send filings made since the last market close (evening / overnight / pre-market)
+            lc = last_close()
+            new = [x for x in new if (filed_at(x) or lc) > lc]
+            if new:
+                send(f"🌙 Catch-up: {len(new)} order filing(s) since last close ({lc:%d-%b %H:%M}).")
+    for x in reversed(new):
+        sym, msg = order_msg(s, x)
+        order_today[sym] = x
+        send(msg)
+
+
 # ---------- state ----------
 seen_posts, arvind_today = set(), {}
 seen_top, current, last, hot = {}, set(), {}, set()
@@ -213,6 +302,12 @@ today = f"{now():%b} {now().day}"
 
 def bumper_check():
     for x in rows:
+        if x["symbol"] in order_today and (x["symbol"], "order") not in bumper_sent:
+            bumper_sent.add((x["symbol"], "order"))
+            send(f"🏗🔥 ORDER WIN + TOP GAINER 🔥🏗\n\nStock: {x['symbol']}\n"
+                 f"✅ NSE top {TOP_N} gainers: {x['ltp']} (+{x['perChange']}%)\n"
+                 f"✅ Order filing today at {order_today[x['symbol']].get('an_dt', '?')}\n\n"
+                 f"⚠️ Price may already reflect the news. Check chart and set a stop-loss.")
         for name, p in arvind_today.items():
             if same_stock(x["symbol"], name) and x["symbol"] not in bumper_sent:
                 bumper_sent.add(x["symbol"])
@@ -292,13 +387,14 @@ def poll_nse():
 def main():
     global arvind_ready
     while True:
-        market_over = hm() >= (15, 30) and not FORCE
+        market_over = hm() >= END_AT and not FORCE
         if market_over or time.time() - START > MAX_RUNTIME:
-            send("⏹ Watch stopped (market closed or job time limit).")
+            send("⏹ Watch stopped (end time or job time limit reached).")
             break
 
         try:
-            poll_arvind()
+            if not ORDERS_ONLY:
+                poll_arvind()
         except Exception as e:
             print("arvind failed:", type(e).__name__, e)
             if not arvind_ready:
@@ -308,7 +404,12 @@ def main():
             with open("debug_moneycontrol.html", "w", encoding="utf-8") as f:
                 f.write(last_html)
 
-        if FORCE or hm() >= (9, 20):
+        try:
+            poll_orders()
+        except Exception as e:
+            print("orders failed:", type(e).__name__, e)
+
+        if not ORDERS_ONLY and (FORCE or hm() >= (9, 20)):
             try:
                 poll_nse()
             except Exception as e:
