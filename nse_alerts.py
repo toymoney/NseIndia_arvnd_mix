@@ -6,12 +6,12 @@ CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 FORCE = os.environ.get("FORCE") == "1"      # 1 = single test cycle, ignores market hours
 ORDERS_ONLY = os.environ.get("ORDERS_ONLY") == "1"   # evening mode: only order filings
 END_AT = tuple(int(v) for v in (os.environ.get("END_AT") or "15:30").split(":"))
-GROUP, TOP_N, POLL = "FOSec", 10, 60
+GROUP, TOP_N, POLL = "allSec", 10, 60
 PROFILE = "https://mmb.moneycontrol.com/arvind151-user-profile-617276696e64313531.html"
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 START = time.time()
-MAX_RUNTIME = 5 * 3600 + 50 * 60
+MAX_RUNTIME = 6 * 3600 + 30 * 60
 TIME_RE = re.compile(r"(\d{1,2}:\d{2}\s*[AP]M)\s+([A-Z][a-z]{2})\s+(\d{1,2})(?:st|nd|rd|th)")
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -65,8 +65,8 @@ def nse_get(s, p):
 
 def gainers(s):
     d = nse_get(s, "live-analysis-variations?index=gainers")
-    g = d.get(GROUP) or d.get("NIFTY") or next(iter(d.values()))
-    return g["data"][:TOP_N]
+    from gainer_beta import all_security_rows
+    return all_security_rows(d)
 
 
 def active_value(s):
@@ -492,41 +492,11 @@ def poll_arvind():
 
 
 def poll_nse():
-    global rows, hot, current, started, summary_done
+    global rows, hot
+    from gainer_beta import poll
     s = nse_session()
-    rows, hot = gainers(s), active_value(s)
-    syms = {x["symbol"] for x in rows}
-    for x in rows:
-        last[x["symbol"]] = (x["ltp"], x["perChange"])
-
-    def tag(x):
-        return " 💰" if x["symbol"] in hot else ""
-
-    if not started:
-        lines = [f"{x['symbol']}  {x['ltp']}  (+{x['perChange']}%){tag(x)}" for x in rows]
-        send(f"🟢 Top {TOP_N} Gainers ({GROUP}) {now():%H:%M}\n" + "\n".join(lines)
-             + f"\n\n📈 {breadth(s)}\n💰 = also in top by traded value\n👤 Arvind latest seen: {arvind_last}")
-        for x in rows:
-            seen_top[x["symbol"]] = (f"{now():%H:%M}", x["ltp"])
-        current = syms
-        started = True
-    else:
-        for x in rows:
-            if x["symbol"] not in current:
-                send(f"🆕 New in Top {TOP_N}: {x['symbol']}  {x['ltp']}  (+{x['perChange']}%){tag(x)} [{now():%H:%M}]")
-                seen_top.setdefault(x["symbol"], (f"{now():%H:%M}", x["ltp"]))
-        current = syms
-
-    bumper_check()
-
-    if hm() >= (15, 25) and started and not summary_done:
-        out = ["📋 Evening summary"]
-        for sym, (t, pr) in seen_top.items():
-            l, pc = last.get(sym, ("?", "?"))
-            out.append(f"{sym}: in at {t} @ {pr} → last {l} ({pc}%)")
-        out.append(f"\n📈 {breadth(s)}")
-        send("\n".join(out))
-        summary_done = True
+    rows = gainers(s)
+    poll(s, rows, nse_get, now)
 
 
 # ---------- main loop ----------
@@ -551,7 +521,7 @@ def main():
         except Exception as e:
             print("orders failed:", type(e).__name__, e)
 
-        if not ORDERS_ONLY and (FORCE or hm() >= (9, 20)):
+        if not ORDERS_ONLY and (FORCE or hm() >= (9, 15)):
             try:
                 poll_nse()
             except Exception as e:
@@ -563,4 +533,5 @@ def main():
         time.sleep(POLL)
 
 
-main()
+if __name__ == "__main__":
+    main()
