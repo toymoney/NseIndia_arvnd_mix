@@ -1,5 +1,17 @@
-import os, re, time, difflib, datetime, requests
+import os, re, sys, time, json, difflib, datetime, atexit, requests
+from urllib.parse import urlparse, quote
 from bs4 import BeautifulSoup
+
+# Flush stdout immediately so GitHub Actions shows live progress
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
+try:
+    from curl_cffi import requests as cffi_requests
+except ImportError:
+    cffi_requests = None
 
 TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
@@ -15,8 +27,8 @@ MAX_RUNTIME = 6 * 3600 + 30 * 60
 TIME_RE = re.compile(r"(\d{1,2}:\d{2}\s*[AP]M)\s+([A-Z][a-z]{2})\s+(\d{1,2})(?:st|nd|rd|th)")
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-H = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"}
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+H = {"User-Agent": UA, "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8"}
 BROWSER_H = {
     "User-Agent": UA,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
@@ -28,8 +40,16 @@ BROWSER_H = {
     "Sec-Fetch-Mode": "navigate",
     "Sec-Fetch-Site": "same-site",
 }
-HN = {**H, "Accept": "application/json",
-      "Referer": "https://www.nseindia.com/market-data/top-gainers-losers"}
+NSE_HTML_H = {
+    **H,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Upgrade-Insecure-Requests": "1",
+}
+NSE_API_H = {
+    **H,
+    "Accept": "application/json, text/plain, */*",
+    "X-Requested-With": "XMLHttpRequest",
+}
 
 
 def now():
@@ -41,24 +61,190 @@ def hm():
     return (n.hour, n.minute)
 
 
+def log(msg):
+    print(f"[{now():%H:%M:%S}] {msg}", flush=True)
+
+
 def send(t):
     try:
         requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
                       json={"chat_id": CHAT_ID, "text": t[:4000]}, timeout=15)
     except Exception as e:
-        print("telegram failed:", type(e).__name__)
+        log(f"telegram failed: {type(e).__name__}")
 
 
-# ---------- NSE ----------
-def nse_session():
-    s = requests.Session()
-    s.get("https://www.nseindia.com", headers=HN, timeout=15)
-    time.sleep(1)
+# ---------- Shared Playwright browser (NEVER start sync_playwright() twice) ----------
+last_html = ""
+_pw = _browser = _page = None
+_nse_ctx = _nse_page = None
+
+
+def _ensure_browser():
+    global _pw, _browser
+    if _browser is None:
+        from playwright.sync_api import sync_playwright
+        _pw = sync_playwright().start()
+        _browser = _pw.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
+    return _browser
+
+
+def _close_nse_page():
+    global _nse_ctx, _nse_page
+    try:
+        if _nse_ctx:
+            _nse_ctx.close()
+    except Exception:
+        pass
+    _nse_ctx = _nse_page = None
+
+
+def close_browser():
+    global _pw, _browser, _page
+    _close_nse_page()
+    try:
+        if _browser:
+            _browser.close()
+        if _pw:
+            _pw.stop()
+    except Exception:
+        pass
+    _pw = _browser = _page = None
+
+
+atexit.register(close_browser)
+
+
+# ---------- NSE (curl_cffi Chrome TLS + domain redirect handling + safe Playwright fallback) ----------
+_nse_sess = None
+_nse_pw_dead = False   # circuit-breaker for current poll cycle if Akamai blocks/tarpits Playwright
+
+
+def _new_http_session():
+    if cffi_requests is not None:
+        return cffi_requests.Session(impersonate="chrome")
+    return requests.Session()
+
+
+def _warm_nse_session(s):
+    """Warm up cookies on NSE homepage + top-gainers page and track redirected domain (.com vs .in)."""
+    base = "https://www.nseindia.com"
+    try:
+        r1 = s.get(base, headers=NSE_HTML_H, timeout=12, allow_redirects=True)
+        parsed = urlparse(str(r1.url))
+        if parsed.scheme and parsed.netloc:
+            base = f"{parsed.scheme}://{parsed.netloc}"
+        log(f"nse warmup home: HTTP {r1.status_code} -> {base}")
+    except Exception as e:
+        log(f"nse warmup home warning: {type(e).__name__} {e}")
+    time.sleep(0.8)
+    try:
+        r2 = s.get(
+            f"{base}/market-data/top-gainers-losers",
+            headers={**NSE_HTML_H, "Referer": f"{base}/"},
+            timeout=12,
+            allow_redirects=True,
+        )
+        parsed2 = urlparse(str(r2.url))
+        if parsed2.scheme and parsed2.netloc:
+            base = f"{parsed2.scheme}://{parsed2.netloc}"
+        log(f"nse warmup gainers page: HTTP {r2.status_code} -> {base}")
+    except Exception as e:
+        log(f"nse warmup page warning: {type(e).__name__} {e}")
+    time.sleep(0.8)
+    s._nse_base = base
     return s
 
 
+def nse_session(force_refresh=False):
+    global _nse_sess
+    if _nse_sess is None or force_refresh:
+        _nse_sess = _warm_nse_session(_new_http_session())
+    return _nse_sess
+
+
+def _nse_playwright_get(p):
+    """Fallback: fetch NSE JSON inside shared Chromium browser with strict 15s timeout."""
+    global _nse_ctx, _nse_page, _nse_pw_dead
+    if _nse_pw_dead:
+        raise RuntimeError("NSE Playwright fallback skipped (already blocked/timed out this cycle)")
+    try:
+        if _nse_page is None:
+            browser = _ensure_browser()
+            _nse_ctx = browser.new_context(
+                user_agent=UA,
+                locale="en-IN",
+                viewport={"width": 1366, "height": 900},
+            )
+            _nse_page = _nse_ctx.new_page()
+            _nse_page.set_default_timeout(15000)
+            _nse_page.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+            )
+            log("nse playwright: loading top-gainers-losers...")
+            _nse_page.goto(
+                "https://www.nseindia.com/market-data/top-gainers-losers",
+                wait_until="domcontentloaded",
+                timeout=20000,
+            )
+            _nse_page.wait_for_timeout(2000)
+            log(f"nse playwright: landed on {_nse_page.url}")
+
+        res = _nse_page.evaluate(
+            """async (path) => {
+                const ctrl = new AbortController();
+                const timer = setTimeout(() => ctrl.abort(), 15000);
+                try {
+                    const r = await fetch('/api/' + path, {
+                        credentials: 'include',
+                        signal: ctrl.signal,
+                        headers: { 'Accept': 'application/json, text/plain, */*' }
+                    });
+                    const text = await r.text();
+                    return { status: r.status, url: r.url, text };
+                } finally {
+                    clearTimeout(timer);
+                }
+            }""",
+            p,
+        )
+        if res["status"] != 200:
+            _nse_pw_dead = True
+            raise RuntimeError(f"Playwright NSE HTTP {res['status']} for {res['url']}")
+        return json.loads(res["text"])
+    except Exception:
+        _nse_pw_dead = True
+        _close_nse_page()
+        raise
+
+
 def nse_get(s, p):
-    r = s.get("https://www.nseindia.com/api/" + p, headers=HN, timeout=15)
+    base = getattr(s, "_nse_base", "https://www.nseindia.com")
+    headers = {
+        **NSE_API_H,
+        "Referer": f"{base}/market-data/top-gainers-losers",
+        "Origin": base,
+    }
+    try:
+        r = s.get(f"{base}/api/{p}", headers=headers, timeout=12, allow_redirects=True)
+    except Exception as e:
+        log(f"nse_get {p} error: {type(e).__name__} {e}; trying Playwright fallback")
+        return _nse_playwright_get(p)
+
+    if r.status_code in (401, 403):
+        log(f"nse_get {p} HTTP {r.status_code} on {r.url}; refreshing cookies once")
+        _warm_nse_session(s)
+        base = getattr(s, "_nse_base", base)
+        headers["Referer"] = f"{base}/market-data/top-gainers-losers"
+        headers["Origin"] = base
+        r = s.get(f"{base}/api/{p}", headers=headers, timeout=12, allow_redirects=True)
+
+    if r.status_code in (401, 403):
+        log(f"nse_get {p} still HTTP {r.status_code} on {r.url}; trying Playwright fallback")
+        return _nse_playwright_get(p)
+
     r.raise_for_status()
     return r.json()
 
@@ -103,31 +289,13 @@ def breadth(s):
 
 
 # ---------- Moneycontrol fetch ----------
-last_html = ""
-_pw = _browser = _page = None
-
-
-def close_browser():
-    global _pw, _browser, _page
-    try:
-        if _browser:
-            _browser.close()
-        if _pw:
-            _pw.stop()
-    except Exception:
-        pass
-    _pw = _browser = _page = None
-
-
 def fetch_profile():
     """keep ONE headless browser open and reload the profile each poll (always the live page)"""
-    global _pw, _browser, _page
-    from playwright.sync_api import sync_playwright
+    global _page
     try:
         if _page is None:
-            _pw = sync_playwright().start()
-            _browser = _pw.chromium.launch()
-            ctx = _browser.new_context(user_agent=UA, locale="en-IN", viewport={"width": 1366, "height": 900})
+            browser = _ensure_browser()
+            ctx = browser.new_context(user_agent=UA, locale="en-IN", viewport={"width": 1366, "height": 900})
             _page = ctx.new_page()
             _page.route("**/*", lambda route: route.abort()
                         if route.request.resource_type in ("image", "media", "font") else route.continue_())
@@ -263,10 +431,12 @@ ORG_RE = re.compile(r"(?:from|by|awarded by|received from)\s+([A-Z][A-Za-z&.()' 
 def pdf_text(url):
     """download the filing PDF from NSE's archive host and return its text ('' if not possible)"""
     try:
-        url = (url or "").replace("nseindia.in", "nseindia.com")
-        if not url.startswith("https://nsearchives.nseindia.com/"):
+        url = (url or "").strip()
+        if not url.startswith(("https://nsearchives.nseindia.com/", "https://nsearchives.nseindia.in/")):
             return ""
-        r = requests.get(url, headers={"User-Agent": UA, "Referer": "https://www.nseindia.com/"}, timeout=25)
+        s = nse_session()
+        base = getattr(s, "_nse_base", "https://www.nseindia.com")
+        r = s.get(url, headers={"User-Agent": UA, "Referer": f"{base}/"}, timeout=20, allow_redirects=True)
         if r.status_code != 200 or len(r.content) > 8_000_000:
             return ""
         from pypdf import PdfReader
@@ -274,7 +444,7 @@ def pdf_text(url):
         rd = PdfReader(io.BytesIO(r.content))
         return "\n".join((p.extract_text() or "") for p in rd.pages[:8])
     except Exception as e:
-        print("pdf failed:", type(e).__name__)
+        log(f"pdf failed: {type(e).__name__}")
         return ""
 
 
@@ -326,7 +496,7 @@ def parse_filing(text):
 def mcap_info(s, sym):
     """returns (market cap in Rs Cr, last price, % change) or None"""
     try:
-        d = nse_get(s, "quote-equity?symbol=" + requests.utils.quote(sym))
+        d = nse_get(s, "quote-equity?symbol=" + quote(sym))
         price = float(d["priceInfo"]["lastPrice"])
         pc = d["priceInfo"].get("pChange")
         shares = float(d["securityInfo"]["issuedSize"])
@@ -343,7 +513,7 @@ def order_msg(s, x):
     scanned = not doc.strip()
     vals = info["inr_cr"] if info else []
     val = max(vals) if vals else None
-    quote = mcap_info(s, sym)
+    quote_data = mcap_info(s, sym)
 
     L = [f"🏗 ORDER WIN: {sym}", f"🕒 Filed: {x.get('an_dt', '?')}"]
     if info and info["client"]:
@@ -361,8 +531,8 @@ def order_msg(s, x):
         L.append(f"⚡ Size: {info['cap']}")
     if info and info["when"]:
         L.append(f"⏳ Timeline: {info['when']}")
-    if quote:
-        mc, price, pc = quote
+    if quote_data:
+        mc, price, pc = quote_data
         L.append(f"📊 Price now: {price} ({pc}% today) | Market cap: ₹{mc:,.0f} Cr")
         if val:
             pct = val / mc * 100
@@ -370,7 +540,7 @@ def order_msg(s, x):
             L.append(f"📐 Order = {pct:.1f}% of market cap  {tag}")
     L.append(f"📝 {text[:300]}")
     if x.get("attchmntFile"):
-        L.append("📎 " + x["attchmntFile"].replace("nseindia.in", "nseindia.com"))
+        L.append("📎 " + x["attchmntFile"])
     L.append("⚠️ Auto-read from the filing, so verify in the PDF. Value may include GST.")
     return sym, "\n".join(L)
 
@@ -399,6 +569,7 @@ def poll_orders():
     if isinstance(data, dict):
         data = data.get("data", [])
     items = [x for x in data if any(w in (x.get("desc") or "").lower() for w in ORDER_WORDS)]
+    log(f"orders poll ok: {len(data)} total announcements, {len(items)} order filings")
     new = []
     for x in items:
         k = (x.get("symbol"), x.get("an_dt"), x.get("desc"))
@@ -460,7 +631,7 @@ def poll_arvind():
             raise ValueError("no posts parsed")
     except Exception as e:
         arvind_fail += 1
-        print("arvind poll failed:", type(e).__name__, e, "| consecutive:", arvind_fail)
+        log(f"arvind poll failed: {type(e).__name__} {e} | consecutive: {arvind_fail}")
         if (FORCE or arvind_fail >= 3) and time.time() - arvind_warn_at > 1800:
             arvind_warn_at = time.time()
             send(f"⚠️ Arvind watcher failing ({arvind_fail}x): {type(e).__name__} {str(e)[:120]}\n"
@@ -471,7 +642,7 @@ def poll_arvind():
     arvind_fail = 0
     top = posts[0]
     arvind_last = f"{top['stock']} @ {top['time']} {top['date']}"
-    print(f"arvind poll ok: {len(posts)} posts, top = {arvind_last}")
+    log(f"arvind poll ok: {len(posts)} posts, top = {arvind_last}")
     if not arvind_base:
         send(f"👤 Arvind151 latest comment\nStock: {top['stock']}\nTime: {top['time']} {top['date']}\n💬 {top['text'][:500]}")
         for q in posts:
@@ -496,12 +667,16 @@ def poll_nse():
     from gainer_beta import poll
     s = nse_session()
     rows = gainers(s)
+    log(f"nse gainers ok: {len(rows)} rows")
     poll(s, rows, nse_get, now)
 
 
 # ---------- main loop ----------
 def main():
+    global _nse_pw_dead
+    log(f"starting nse_alerts (FORCE={FORCE}, ORDERS_ONLY={ORDERS_ONLY}, END_AT={END_AT}, curl_cffi={cffi_requests is not None})")
     while True:
+        _nse_pw_dead = False
         market_over = hm() >= END_AT and not FORCE
         if market_over or time.time() - START > MAX_RUNTIME:
             send("⏹ Watch stopped (end time or job time limit reached).")
@@ -511,7 +686,7 @@ def main():
             if not ORDERS_ONLY:
                 poll_arvind()
         except Exception as e:
-            print("arvind crashed:", type(e).__name__, e)
+            log(f"arvind crashed: {type(e).__name__} {e}")
         if FORCE and last_html:
             with open("debug_moneycontrol.html", "w", encoding="utf-8") as f:
                 f.write(last_html)
@@ -519,13 +694,13 @@ def main():
         try:
             poll_orders()
         except Exception as e:
-            print("orders failed:", type(e).__name__, e)
+            log(f"orders failed: {type(e).__name__} {e}")
 
         if not ORDERS_ONLY and (FORCE or hm() >= (9, 15)):
             try:
                 poll_nse()
             except Exception as e:
-                print("nse failed:", type(e).__name__, e)
+                log(f"nse failed: {type(e).__name__} {e}")
 
         if FORCE:
             send("✅ Test cycle finished")
