@@ -1,4 +1,4 @@
-"""All-Securities + same-day filings; EquityPandit is an observational beta."""
+"""All-Securities + filings since previous market close; EquityPandit is an observational beta."""
 import datetime as dt
 import json
 import os
@@ -92,18 +92,29 @@ def save_state(path, state):
     tmp.replace(path)
 
 
-def same_day_filings(data, date):
+def prev_market_close(ref_now):
+    """Previous trading day's 15:30 IST (so evening/overnight/weekend filings count for today)."""
+    d = ref_now.replace(hour=15, minute=30, second=0, microsecond=0) - dt.timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= dt.timedelta(days=1)
+    return d
+
+
+def filings_since_close(data, cutoff):
     if isinstance(data, dict):
         data = data.get('data')
     if not isinstance(data, list):
         raise ValueError('Invalid announcement response')
     out = {}
+    tz = cutoff.tzinfo
     for x in data:
         try:
             stamp = dt.datetime.strptime(x.get('an_dt', ''), '%d-%b-%Y %H:%M:%S')
+            if tz is not None:
+                stamp = stamp.replace(tzinfo=tz)
         except ValueError:
             continue
-        if stamp.date().isoformat() == date:
+        if stamp > cutoff:
             out.setdefault(str(x.get('symbol', '')).upper(), []).append(x)
     return out
 
@@ -121,15 +132,23 @@ def alert_category(ep):
 
 
 def poll(session, rows, nse_get, now):
-    stamp = now().isoformat()
+    ref_now = now()
+    stamp = ref_now.isoformat()
     day = stamp[:10]
     folder = ROOT / day
     folder.mkdir(parents=True, exist_ok=True)
     state_path = folder / 'state.json'
     state = json.loads(state_path.read_text()) if state_path.exists() else {'sent': [], 'tracked': {}}
+    cutoff = prev_market_close(ref_now)
     try:
-        data = nse_get(session, 'corporate-announcements?index=equities&from_date=' + now().strftime('%d-%m-%Y') + '&to_date=' + now().strftime('%d-%m-%Y'))
-        filings = same_day_filings(data, day)
+        data = nse_get(
+            session,
+            'corporate-announcements?index=equities&from_date='
+            + cutoff.strftime('%d-%m-%Y')
+            + '&to_date='
+            + ref_now.strftime('%d-%m-%Y'),
+        )
+        filings = filings_since_close(data, cutoff)
         filing_error = None
     except Exception as exc:
         filings, filing_error = {}, type(exc).__name__
