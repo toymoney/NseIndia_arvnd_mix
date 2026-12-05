@@ -23,7 +23,7 @@ PROFILE = "https://mmb.moneycontrol.com/arvind151-user-profile-617276696e6431353
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 START = time.time()
-MAX_RUNTIME = 6 * 3600 + 30 * 60
+MAX_RUNTIME = 5 * 3600
 TIME_RE = re.compile(r"(\d{1,2}:\d{2}\s*[AP]M)\s+([A-Z][a-z]{2})\s+(\d{1,2})(?:st|nd|rd|th)")
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -705,7 +705,7 @@ def main():
         if FORCE:
             send("✅ Test cycle finished")
             break
-        time.sleep(POLL)
+        time.sleep(15 if (9, 14) <= hm() <= (9, 17) else POLL)
 
 
 if __name__ == "__main__":
