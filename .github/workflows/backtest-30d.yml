@@ -1,0 +1,33 @@
+name: 30-Day Sniper Backtest
+
+on:
+  workflow_dispatch:
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install backtest dependencies
+        run: pip install yfinance pandas requests
+
+      - name: Run 30-day intraday backtest
+        run: python -u backtest_30d.py
+
+      - name: Upload backtest CSV
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backtest-30d-results
+          path: backtest_30d_results.csv
+          retention-days: 30
+          if-no-files-found: warn
