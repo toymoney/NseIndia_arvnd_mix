@@ -4,60 +4,82 @@ on:
   workflow_dispatch:
     inputs:
       test_mode:
-        description: "1 = run one test cycle now (ignores market hours)"
-        default: "0"
+        description: 'Run a single test cycle (ignores market hours)'
+        type: boolean
+        default: false
       orders_only:
-        description: "1 = evening mode: only order-win filings, runs until 21:30 IST"
-        default: "0"
+        description: 'Evening mode: only NSE order filings'
+        type: boolean
+        default: false
   schedule:
-    # Market session: 09:10 AM IST (03:40 UTC), Mon-Fri
-    - cron: "40 3 * * 1-5"
-    # Evening orders-only watch: 03:45 PM IST (10:15 UTC), Mon-Fri, runs until ~21:30 IST
-    - cron: "15 10 * * 1-5"
+    - cron: '25 3 * * 1-5'   # ~8:55-9:00 AM IST start (stops cleanly after 5h ~14:00 IST)
+    - cron: '33 8 * * 1-5'   # ~2:03 PM IST restart (~3 min later, restores research cache until 15:30 IST)
+    - cron: '15 10 * * 1-5'  # 3:45 PM IST evening orders-only watch (until 21:00 IST)
 
 concurrency:
-  group: nse-alerts-watch
+  group: nse-alerts
   cancel-in-progress: false
 
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 420
+    timeout-minutes: 330
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - run: pip install -r requirements.txt
-      - run: playwright install --with-deps chromium
+          python-version: '3.12'
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install Playwright Chromium
+        run: playwright install --with-deps chromium
+
       - name: Set research date
-        id: day
+        id: research_date
         run: echo "value=$(TZ=Asia/Kolkata date +%F)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v4
+
+      - name: Restore research cache
+        uses: actions/cache/restore@v4
         with:
           path: research
-          key: research-${{ steps.day.outputs.value }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: research-${{ steps.day.outputs.value }}-
-      - run: python nse_alerts.py
+          key: research-${{ steps.research_date.outputs.value }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: research-${{ steps.research_date.outputs.value }}-
+          fail-on-cache-miss: false
+
+      - name: Run NSE & Arvind watcher
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          FORCE: ${{ github.event.inputs.test_mode }}
-          ORDERS_ONLY: ${{ (github.event.schedule == '15 10 * * 1-5' || github.event.inputs.orders_only == '1') && '1' || '0' }}
-          END_AT: ${{ (github.event.schedule == '15 10 * * 1-5' || github.event.inputs.orders_only == '1') && '21:30' || '15:30' }}
-      - uses: actions/upload-artifact@v4
+          FORCE: ${{ (github.event_name == 'workflow_dispatch' && inputs.test_mode) && '1' || '0' }}
+          ORDERS_ONLY: ${{ ((github.event_name == 'workflow_dispatch' && inputs.orders_only) || github.event.schedule == '15 10 * * 1-5') && '1' || '0' }}
+          END_AT: ${{ ((github.event_name == 'workflow_dispatch' && inputs.orders_only) || github.event.schedule == '15 10 * * 1-5') && '21:00' || '15:30' }}
+        run: python nse_alerts.py
+
+      - name: Upload Moneycontrol debug HTML
         if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: moneycontrol-debug
           path: debug_moneycontrol.html
           if-no-files-found: ignore
-      - uses: actions/cache/save@v4
+
+      - name: Save research cache
         if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
         with:
           path: research
-          key: research-${{ steps.day.outputs.value }}-${{ github.run_id }}-${{ github.run_attempt }}
-      - uses: actions/upload-artifact@v4
+          key: research-${{ steps.research_date.outputs.value }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload research artifact
         if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: gainer-beta-research-${{ github.run_id }}-${{ github.run_attempt }}
           path: research/
