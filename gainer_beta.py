@@ -11,6 +11,8 @@ import requests
 ROOT = Path(os.getenv('RESEARCH_DIR', 'research'))
 MAX_SNIPER_ALERTS = int(os.getenv('MAX_SNIPER_ALERTS', '2'))  # cap to 1-2 high-conviction buys/day
 MIN_TURNOVER_CR = float(os.getenv('MIN_TURNOVER_CR', '3.0'))
+MAX_TURNOVER_CR = float(os.getenv('MAX_TURNOVER_CR', '15.0'))  # exclude heavy large-caps
+MAX_MCAP_CR = float(os.getenv('MAX_MCAP_CR', '20000.0'))     # mid & small cap only
 SNIPER_END_HM = (10, 30)  # morning absorption window: 09:15 - 10:30 IST
 
 THRESHOLDS = {
@@ -102,6 +104,8 @@ def ep_snapshot(symbol, name, timestamp):
             if len(matches) != 1:
                 raise ValueError('No unique exact symbol match')
             _codes[symbol] = matches[0]['coCode']
+            result['mcap_cr'] = matches[0].get('mcap') or matches[0].get('marketCap')
+            result['cap_type'] = str(matches[0].get('capType') or matches[0].get('marketCapCategory') or '')
         r = requests.get(API + '/' + str(_codes[symbol]) + '/ratings', timeout=12)
         r.raise_for_status()
         result.update(parse_ratings(r.json(), symbol))
@@ -147,7 +151,9 @@ def evaluate_sniper(row, ep, ref_now, force=False):
         and near_hi_pct <= 1.5
         and 5.0 <= pct <= 13.0
         and not is_10_uc
-        and t_cr >= MIN_TURNOVER_CR
+        and MIN_TURNOVER_CR <= t_cr <= MAX_TURNOVER_CR
+        and 'large' not in str(ep.get('cap_type') or '').lower()
+        and (ep.get('mcap_cr') is None or float(ep.get('mcap_cr')) <= MAX_MCAP_CR)
         and bool(ep.get('passed'))
     )
     return ok, metrics
@@ -393,7 +399,7 @@ def poll(session, rows, nse_get, now):
             t_sc = (vals.get('Technical Rating Breakdown') or {}).get('score', '?')
             v_sc = (vals.get('Valuation') or {}).get('score', '?')
             p_sc = (vals.get('Profitability') or {}).get('score', '?')
-            sl = round(float(row['open_price']) * 0.99, 2)
+            sl = round(float(row['ltp']) * 0.985, 2)
             t1 = round(float(row['ltp']) * 1.03, 2)
             t2 = round(float(row['ltp']) * 1.05, 2)
             if matches:
@@ -409,7 +415,7 @@ def poll(session, rows, nse_get, now):
                 f"Open≈Low: ₹{row['open_price']} / ₹{row['low_price']} (dip {metrics['dip_pct']}%, gap {metrics['gap_pct']:+}%, near high {metrics['near_hi_pct']}%)\n"
                 f"EP Quality/Value: Fund {f_sc}/10 | Val {v_sc}/2 | Prof {p_sc}/2 | Tech {t_sc}/10\n"
                 f"{filing_line}\n"
-                f"🎯 Ref levels: Target +3% ₹{t1} / +5% ₹{t2} | Strict SL below Open ₹{sl}\n"
+                f"🎯 Ref levels: Target +3% ₹{t1} / +5% ₹{t2} | Strict SL (-1.5%) ₹{sl}\n"
                 f"{ep.get('url', '')}"
             )
             try:
