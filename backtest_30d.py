@@ -1,6 +1,6 @@
 """
-30-Day Intraday Backtest matching gainer_beta.py 1-for-1:
-Mid/Small-cap (₹3-15 Cr early turnover, non-Large Cap) + Open≈Low + VWAP (+1% to +3%) + EP Quality/Value.
+Full-NSE 30-Day Intraday Backtest (EP-free Price + VWAP + RVOL Breakout, 1 morning + 1 afternoon/day).
+Scans NSE EQUITY_L.csv (~2,000 EQ stocks, excluding Nifty 50 large-caps).
 """
 import csv
 import io
@@ -8,118 +8,115 @@ import requests
 import pandas as pd
 import yfinance as yf
 
-MAX_ALERTS_PER_DAY = 2
+MAX_MORNING_ALERTS = 1
+MAX_AFTERNOON_ALERTS = 1
 MIN_TURNOVER_CR = 3.0
-MAX_TURNOVER_CR = 15.0
-MAX_MCAP_CR = 20000.0
-MIN_VWAP_PCT = 1.0
+MIN_RVOL = 3.0            # at least 3x 10-day average daily volume
+MIN_VWAP_PCT = 1.2
 MAX_VWAP_PCT = 3.0
-TARGET_1_PCT = 3.0
-TARGET_2_PCT = 5.0
-SL_FROM_ENTRY_PCT = 1.5  # fixed -1.5% SL from entry
-USE_EP_FILTER = True
-
-EP_API = "https://uapi.equitypandit.com/serve/api/v1/market-scans/stocks"
-_ep_cache = {}
+TARGET_1_PCT = 5.0
+TARGET_2_PCT = 8.0
+SL_FROM_ENTRY_PCT = 2.5   # -2.5% SL for small-cap volatility
 
 
-def get_nse_universe():
-    """Fetch Nifty 500 + Nifty Smallcap 250 symbols (large-caps excluded via EP/turnover)."""
-    urls = [
-        "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv",
-        "https://www.niftyindices.com/IndexConstituent/ind_niftysmallcap250list.csv",
-    ]
-    syms = set()
+def get_full_nse_universe():
+    """Fetch full NSE EQ list (~2,000 stocks) and exclude Nifty 50 large-caps."""
     headers = {"User-Agent": "Mozilla/5.0"}
-    for u in urls:
-        try:
-            r = requests.get(u, headers=headers, timeout=15)
-            if r.status_code == 200 and "Symbol" in r.text:
-                df = pd.read_csv(io.StringIO(r.text))
-                syms.update(df["Symbol"].dropna().astype(str).str.strip().tolist())
-        except Exception as e:
-            print(f"Warning: could not fetch {u}: {e}")
-    syms.update(["SAKSOFT", "SOLEX", "NDLVENTURE", "CARRARO", "TRIVENI", "IVALUE", "PARAS", "KSHINTL", "REFEX", "INDIGOPNTS"])
-    syms = sorted(s for s in syms if s and s.isalnum())
-    print(f"Loaded {len(syms)} NSE symbols for 30-day 5m backtest.")
+    nifty50 = set()
+    try:
+        r50 = requests.get("https://www.niftyindices.com/IndexConstituent/ind_nifty50list.csv", headers=headers, timeout=15)
+        if r50.status_code == 200 and "Symbol" in r50.text:
+            nifty50 = set(pd.read_csv(io.StringIO(r50.text))["Symbol"].dropna().astype(str).str.strip())
+    except Exception:
+        pass
+
+    syms = set()
+    try:
+        r = requests.get("https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv", headers=headers, timeout=20)
+        if r.status_code == 200 and "SYMBOL" in r.text:
+            df = pd.read_csv(io.StringIO(r.text))
+            df.columns = [c.strip() for c in df.columns]
+            if "SERIES" in df.columns:
+                df = df[df["SERIES"].astype(str).str.strip() == "EQ"]
+            syms.update(df["SYMBOL"].dropna().astype(str).str.strip())
+    except Exception as e:
+        print(f"EQUITY_L.csv warning: {e}")
+
+    if len(syms) < 300:
+        for u in (
+            "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv",
+            "https://www.niftyindices.com/IndexConstituent/ind_niftysmallcap250list.csv",
+            "https://www.niftyindices.com/IndexConstituent/ind_niftymicrocap250_list.csv",
+        ):
+            try:
+                r = requests.get(u, headers=headers, timeout=15)
+                if r.status_code == 200 and "Symbol" in r.text:
+                    syms.update(pd.read_csv(io.StringIO(r.text))["Symbol"].dropna().astype(str).str.strip())
+            except Exception:
+                pass
+
+    syms.update(["SAKSOFT", "SOLEX", "NDLVENTURE", "CARRARO", "TRIVENI", "IVALUE", "OLAELEC", "MOL", "STUDDS"])
+    syms = sorted(s for s in syms if s and s.isalnum() and s not in nifty50)
+    print(f"Loaded {len(syms)} NSE non-Nifty50 EQ symbols.")
     return syms
 
 
-def check_ep_quality_value(sym):
-    if not USE_EP_FILTER:
-        return True, None, None, None
-    if sym in _ep_cache:
-        return _ep_cache[sym]
-    res = (False, None, None, None)
-    try:
-        r = requests.get(EP_API, params={"search": sym}, timeout=10)
-        matches = [x for x in (r.json().get("data") or {}).get("dataList", [])
-                   if str(x.get("symbol", "")).upper() == sym.upper()]
-        if len(matches) == 1:
-            m0 = matches[0]
-            cap_type = str(m0.get("capType") or m0.get("marketCapCategory") or "").lower()
-            mcap = m0.get("mcap") or m0.get("marketCap")
-            if "large" in cap_type or (mcap is not None and float(mcap) > MAX_MCAP_CR):
-                _ep_cache[sym] = (False, None, None, None)
-                return _ep_cache[sym]
-            code = m0["coCode"]
-            rr = requests.get(f"{EP_API}/{code}/ratings", timeout=10).json().get("data") or {}
-            fund = (rr.get("fundamental") or {}).get("rating")
-            pillars = {}
-            for sec in ("fundamental", "technical"):
-                for p in ((rr.get(sec) or {}).get("breakdown") or {}).get("pillars", []):
-                    if p.get("score") is not None:
-                        pillars[p["label"]] = round(float(p["score"]), 1)
-            f_sc = round(float(fund), 2) if fund is not None else None
-            val_sc = pillars.get("Valuation")
-            prof_sc = pillars.get("Profitability")
-            ok = bool(
-                f_sc is not None and val_sc is not None and (
-                    (f_sc >= 6.0 and val_sc >= 1.5)
-                    or (f_sc >= 7.5 and (prof_sc or 0) >= 1.8 and val_sc >= 1.4)
-                )
-            )
-            res = (ok, f_sc, val_sc, prof_sc)
-    except Exception:
-        pass
-    _ep_cache[sym] = res
-    return res
-
-
 def run_backtest():
-    syms = get_nse_universe()
-    tickers = [f"{s}.NS" for s in syms]
+    syms = get_full_nse_universe()
 
-    print("Downloading 1-month daily bars to pre-filter days with >= +5% intraday high...")
-    daily = yf.download(tickers, period="2mo", interval="1d", group_by="ticker", progress=False, threads=True)
-
+    # Step 1: Fast daily pre-filter in batches of 200 to find stocks with >= +6% spike & >= 3 Cr turnover
+    print("Pre-filtering full NSE universe on 2-month daily bars...")
     active_syms = []
     prev_close_map = {}
-    for sym in syms:
-        tk = f"{sym}.NS"
+    avg_vol_map = {}
+
+    for i in range(0, len(syms), 200):
+        batch = syms[i:i + 200]
+        tickers = [f"{s}.NS" for s in batch]
         try:
-            df = daily[tk].dropna(subset=["Open", "High", "Close"])
-            if len(df) < 5:
-                continue
-            df = df.copy()
-            df["prev_close"] = df["Close"].shift(1)
-            recent = df.tail(25)
-            for idx, row in recent.iterrows():
-                if pd.notna(row["prev_close"]) and row["prev_close"] > 0:
-                    prev_close_map[(sym, idx.strftime("%Y-%m-%d"))] = float(row["prev_close"])
-            max_move = ((recent["High"] - recent["prev_close"]) / recent["prev_close"] * 100).max()
-            if pd.notna(max_move) and max_move >= 5.0:
-                active_syms.append(sym)
+            daily = yf.download(tickers, period="2mo", interval="1d", group_by="ticker", progress=False, threads=True)
         except Exception:
             continue
+        for sym in batch:
+            tk = f"{sym}.NS"
+            try:
+                df = daily[tk] if len(batch) > 1 else daily
+                df = df.dropna(subset=["Open", "High", "Close", "Volume"])
+                if len(df) < 12:
+                    continue
+                df = df.copy()
+                df["prev_close"] = df["Close"].shift(1)
+                df["avg_vol_10"] = df["Volume"].shift(1).rolling(10).mean()
+                recent = df.tail(22)
+                hit = False
+                for idx, row in recent.iterrows():
+                    dstr = idx.strftime("%Y-%m-%d")
+                    pc = row["prev_close"]
+                    av = row["avg_vol_10"]
+                    if pd.notna(pc) and pc > 0:
+                        prev_close_map[(sym, dstr)] = float(pc)
+                    if pd.notna(av) and av > 0:
+                        avg_vol_map[(sym, dstr)] = float(av)
+                    if pd.notna(pc) and pc > 0:
+                        hi_pct = (float(row["High"]) - float(pc)) / float(pc) * 100.0
+                        day_t_cr = float(row["Close"]) * float(row["Volume"]) / 1e7
+                        if hi_pct >= 6.0 and day_t_cr >= MIN_TURNOVER_CR:
+                            hit = True
+                if hit:
+                    active_syms.append(sym)
+            except Exception:
+                continue
 
-    print(f"Pre-filtered to {len(active_syms)} stocks with >= +5% intraday spikes. Downloading 5-min bars (1mo)...")
+    print(f"Pre-filtered to {len(active_syms)} active small/mid-cap movers. Downloading 5-min bars...")
     raw_candidates = []
 
     for i in range(0, len(active_syms), 50):
         batch = active_syms[i:i + 50]
         btk = [f"{s}.NS" for s in batch]
-        data_5m = yf.download(btk, period="1mo", interval="5m", group_by="ticker", progress=False, threads=True)
+        try:
+            data_5m = yf.download(btk, period="1mo", interval="5m", group_by="ticker", progress=False, threads=True)
+        except Exception:
+            continue
         for sym in batch:
             tk = f"{sym}.NS"
             try:
@@ -134,11 +131,12 @@ def run_backtest():
 
                 for day_str, day_df in df.groupby(df.index.strftime("%Y-%m-%d")):
                     prev_c = prev_close_map.get((sym, day_str))
-                    if not prev_c or len(day_df) < 5:
+                    avg_v = avg_vol_map.get((sym, day_str))
+                    if not prev_c or not avg_v or len(day_df) < 5:
                         continue
                     day_open = float(day_df.iloc[0]["Open"])
                     gap_pct = (day_open - prev_c) / prev_c * 100.0
-                    if gap_pct > 4.0:
+                    if gap_pct > 3.0:
                         continue
 
                     run_low = float("inf")
@@ -158,7 +156,7 @@ def run_backtest():
                         cum_turnover += b_cl * b_vol
                         cum_vol += b_vol
 
-                        if hm < (9, 15) or hm > (10, 30) or cum_vol <= 0:
+                        if hm < (9, 15) or hm > (14, 45) or cum_vol <= 0:
                             continue
                         vwap = cum_turnover / cum_vol
                         dist_vwap_pct = (b_cl - vwap) / vwap * 100.0
@@ -166,19 +164,22 @@ def run_backtest():
                         near_hi_pct = (run_high - b_cl) / run_high * 100.0 if run_high else 99.0
                         pct = (b_cl - prev_c) / prev_c * 100.0
                         t_cr = cum_turnover / 1e7
+                        rvol = cum_vol / avg_v
                         is_10_uc = (9.90 <= pct <= 10.05 and abs(run_high - b_cl) < 0.02)
 
-                        if (dip_pct <= 0.35 and near_hi_pct <= 1.5 and 5.0 <= pct <= 13.0
+                        if (dip_pct <= 1.2 and near_hi_pct <= 1.5 and 5.0 <= pct <= 12.0
                                 and not is_10_uc
-                                and MIN_TURNOVER_CR <= t_cr <= MAX_TURNOVER_CR
+                                and t_cr >= MIN_TURNOVER_CR
+                                and rvol >= MIN_RVOL
                                 and MIN_VWAP_PCT <= dist_vwap_pct <= MAX_VWAP_PCT):
-                            triggered = (ts, b_cl, pct, gap_pct, dip_pct, t_cr, vwap, dist_vwap_pct)
+                            slot = "MORNING" if hm < (11, 30) else "AFTERNOON"
+                            triggered = (ts, slot, b_cl, pct, gap_pct, dip_pct, t_cr, vwap, dist_vwap_pct, rvol)
                             break
 
                     if not triggered:
                         continue
 
-                    trig_ts, entry, entry_pct, gap_pct, dip_pct, t_cr, vwap, dist_vwap_pct = triggered
+                    trig_ts, slot, entry, entry_pct, gap_pct, dip_pct, t_cr, vwap, dist_vwap_pct, rvol = triggered
                     after = day_df[day_df.index > trig_ts]
                     after = after[after.index.map(lambda x: (x.hour, x.minute) <= (15, 15))]
                     if after.empty:
@@ -199,24 +200,24 @@ def run_backtest():
                             exit_price = sl_price
                             break
                         if float(ab["High"]) >= t2_price:
-                            outcome = "TARGET_5PCT"
+                            outcome = "TARGET_8PCT"
                             exit_price = t2_price
                             break
                         if float(ab["High"]) >= t1_price and outcome == "EOD":
-                            outcome = "TARGET_3PCT"
+                            outcome = "TARGET_5PCT"
                             exit_price = t1_price
 
                     raw_candidates.append({
                         "date": day_str,
                         "time_ist": trig_ts.strftime("%H:%M"),
+                        "slot": slot,
                         "symbol": sym,
                         "entry_price": round(entry, 2),
                         "vwap": round(vwap, 2),
                         "dist_vwap_pct": round(dist_vwap_pct, 2),
+                        "rvol": round(rvol, 1),
                         "entry_day_pct": round(entry_pct, 2),
                         "turnover_cr": round(t_cr, 2),
-                        "gap_pct": round(gap_pct, 2),
-                        "dip_pct": round(dip_pct, 2),
                         "peak_pct": round((peak_after - entry) / entry * 100.0, 2),
                         "max_dd_pct": round((trough_after - entry) / entry * 100.0, 2),
                         "eod_pct": round((float(after.iloc[-1]["Close"]) - entry) / entry * 100.0, 2),
@@ -226,21 +227,17 @@ def run_backtest():
             except Exception:
                 continue
 
-    raw_candidates.sort(key=lambda x: (x["date"], x["time_ist"], -x["turnover_cr"]))
+    # Pick earliest trigger per slot (highest RVOL breaks ties), max 1 morning + 1 afternoon/day
+    raw_candidates.sort(key=lambda x: (x["date"], x["time_ist"], -x["rvol"]))
     final_trades = []
-    per_day = {}
+    slot_counts = {}
     for c in raw_candidates:
-        d = c["date"]
-        if per_day.get(d, 0) >= MAX_ALERTS_PER_DAY:
+        key = (c["date"], c["slot"])
+        cap = MAX_MORNING_ALERTS if c["slot"] == "MORNING" else MAX_AFTERNOON_ALERTS
+        if slot_counts.get(key, 0) >= cap:
             continue
-        ok, f_sc, val_sc, prof_sc = check_ep_quality_value(c["symbol"])
-        if not ok:
-            continue
-        c["ep_fund"] = f_sc
-        c["ep_val"] = val_sc
-        c["ep_prof"] = prof_sc
         final_trades.append(c)
-        per_day[d] = per_day.get(d, 0) + 1
+        slot_counts[key] = slot_counts.get(key, 0) + 1
 
     out_csv = "backtest_30d_results.csv"
     if final_trades:
@@ -250,20 +247,24 @@ def run_backtest():
             w.writerows(final_trades)
 
     n = len(final_trades)
+    days = len(set(t["date"] for t in final_trades))
     wins = sum(1 for t in final_trades if t["exit_pct"] > 0)
-    t3 = sum(1 for t in final_trades if t["peak_pct"] >= 3.0)
     t5 = sum(1 for t in final_trades if t["peak_pct"] >= 5.0)
+    t8 = sum(1 for t in final_trades if t["peak_pct"] >= 8.0)
     sl = sum(1 for t in final_trades if t["outcome"] == "SL_HIT")
     avg_ret = sum(t["exit_pct"] for t in final_trades) / n if n else 0.0
+    tot_ret = sum(t["exit_pct"] for t in final_trades)
+    gw = sum(t["exit_pct"] for t in final_trades if t["exit_pct"] > 0)
+    gl = abs(sum(t["exit_pct"] for t in final_trades if t["exit_pct"] < 0))
+    pf = gw / gl if gl > 0 else float("inf")
 
-    print(f"\n=== 30-DAY BACKTEST SUMMARY ({n} alerts across {len(per_day)} trading days) ===")
-    print(f"Wins (exit > 0%): {wins}/{n} ({wins/n*100:.1f}%)" if n else "No trades matched.")
+    print(f"\n=== FULL-NSE 30-DAY BACKTEST ({n} trades across {days} trading days) ===")
     if n:
-        print(f"Hit +3% peak: {t3}/{n} ({t3/n*100:.1f}%) | Hit +5% peak: {t5}/{n} ({t5/n*100:.1f}%) | SL Hit: {sl}/{n}")
-        print(f"Average trade return: {avg_ret:+.2f}%")
-        print("\nDate       | Time  | Symbol      | Entry    | VWAP% | TurnCr | Peak%  | EOD%   | Outcome     | Exit%  | EP F/V")
+        print(f"Wins (exit > 0%): {wins}/{n} ({wins/n*100:.1f}%) | +5% peak: {t5}/{n} ({t5/n*100:.0f}%) | +8% peak: {t8}/{n} | SL Hit: {sl}/{n}")
+        print(f"Avg Exit: {avg_ret:+.2f}% | Total Return: {tot_ret:+.2f}% | Profit Factor: {pf:.2f}")
+        print("\nDate       | Time  | Slot      | Symbol      | Entry    | RVOL  | VWAP% | Peak%  | EOD%   | Outcome     | Exit%")
         for t in final_trades:
-            print(f"{t['date']} | {t['time_ist']} | {t['symbol']:11s} | ₹{t['entry_price']:7.2f} | {t['dist_vwap_pct']:+4.1f}% | {t['turnover_cr']:6.1f} | {t['peak_pct']:+5.2f}% | {t['eod_pct']:+5.2f}% | {t['outcome']:11s} | {t['exit_pct']:+5.2f}% | {t['ep_fund']}/{t['ep_val']}")
+            print(f"{t['date']} | {t['time_ist']} | {t['slot']:9s} | {t['symbol']:11s} | ₹{t['entry_price']:7.2f} | {t['rvol']:4.1f}x | {t['dist_vwap_pct']:+4.1f}% | {t['peak_pct']:+5.2f}% | {t['eod_pct']:+5.2f}% | {t['outcome']:11s} | {t['exit_pct']:+5.2f}%")
         print(f"\nSaved full table to {out_csv}")
 
 
