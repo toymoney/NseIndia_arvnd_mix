@@ -1,4 +1,4 @@
-"""All-Securities Day-1 Absorption Sniper (max 2 alerts/day) + lightweight daily summary.csv."""
+"""All-Securities Day-1 Absorption Sniper (mid/small-cap + VWAP sweet spot + max 2 alerts/day)."""
 import csv
 import datetime as dt
 import json
@@ -9,11 +9,13 @@ from urllib.parse import quote
 import requests
 
 ROOT = Path(os.getenv('RESEARCH_DIR', 'research'))
-MAX_SNIPER_ALERTS = int(os.getenv('MAX_SNIPER_ALERTS', '2'))  # cap to 1-2 high-conviction buys/day
+MAX_SNIPER_ALERTS = int(os.getenv('MAX_SNIPER_ALERTS', '2'))   # cap to 1-2 high-conviction buys/day
 MIN_TURNOVER_CR = float(os.getenv('MIN_TURNOVER_CR', '3.0'))
 MAX_TURNOVER_CR = float(os.getenv('MAX_TURNOVER_CR', '15.0'))  # exclude heavy large-caps
-MAX_MCAP_CR = float(os.getenv('MAX_MCAP_CR', '20000.0'))     # mid & small cap only
-SNIPER_END_HM = (10, 30)  # morning absorption window: 09:15 - 10:30 IST
+MAX_MCAP_CR = float(os.getenv('MAX_MCAP_CR', '20000.0'))       # mid & small cap only
+MIN_VWAP_PCT = float(os.getenv('MIN_VWAP_PCT', '1.0'))         # sweet spot: +1% to +3% above VWAP
+MAX_VWAP_PCT = float(os.getenv('MAX_VWAP_PCT', '3.0'))
+SNIPER_END_HM = (10, 30)                                       # morning window: 09:15 - 10:30 IST
 
 THRESHOLDS = {
     'Fundamental Rating Breakdown': 6.6, 'Profitability': 1.9,
@@ -37,20 +39,24 @@ def all_security_rows(payload):
     return [r for r in group['data'] if r.get('symbol')]
 
 
-def parse_turnover_cr(s):
+def parse_scaled_num(s):
     if not s:
         return 0.0
     s = str(s).replace(',', '').strip()
     try:
         if s.endswith('Cr'):
-            return float(s[:-2].strip())
+            return float(s[:-2].strip()) * 1e7
         if s.endswith('L'):
-            return float(s[:-1].strip()) / 100.0
+            return float(s[:-1].strip()) * 1e5
         if s.endswith('K'):
-            return float(s[:-1].strip()) / 10000.0
-        return float(s) / 1e7
+            return float(s[:-1].strip()) * 1e3
+        return float(s)
     except Exception:
         return 0.0
+
+
+def parse_turnover_cr(s):
+    return parse_scaled_num(s) / 1e7
 
 
 def parse_ratings(payload, symbol):
@@ -116,8 +122,22 @@ def ep_snapshot(symbol, name, timestamp):
     return result
 
 
+def compute_vwap_info(row):
+    val = parse_scaled_num(row.get('turnover'))
+    qty = parse_scaled_num(row.get('trade_quantity'))
+    try:
+        ltp = float(row['ltp'])
+    except (KeyError, TypeError, ValueError):
+        return None, None
+    if val <= 0 or qty <= 0:
+        return None, None
+    vwap = val / qty
+    dist_pct = (ltp - vwap) / vwap * 100.0
+    return round(vwap, 2), round(dist_pct, 2)
+
+
 def evaluate_sniper(row, ep, ref_now, force=False):
-    """Day-1 Open≈Low Absorption + Liquidity + EP Quality/Value sniper check."""
+    """Day-1 Open≈Low Absorption + Mid/Small-cap Turnover + VWAP Sweet Spot + EP Quality/Value."""
     hm_now = (ref_now.hour, ref_now.minute)
     if not force and not ((9, 15) <= hm_now <= SNIPER_END_HM):
         return False, {}
@@ -137,13 +157,22 @@ def evaluate_sniper(row, ep, ref_now, force=False):
     gap_pct = (op - prev) / prev * 100.0
     dip_pct = (op - lo) / op * 100.0
     near_hi_pct = (hi - ltp) / hi * 100.0
+    vwap, dist_vwap_pct = compute_vwap_info(row)
     is_10_uc = (9.90 <= pct <= 10.05 and abs(hi - ltp) < 0.02)
+
+    mcap_val = ep.get('mcap_cr')
+    try:
+        mcap_ok = (mcap_val is None or float(mcap_val) <= MAX_MCAP_CR)
+    except (TypeError, ValueError):
+        mcap_ok = True
 
     metrics = {
         't_cr': round(t_cr, 2),
         'gap_pct': round(gap_pct, 2),
         'dip_pct': round(dip_pct, 2),
         'near_hi_pct': round(near_hi_pct, 2),
+        'vwap': vwap,
+        'dist_vwap_pct': dist_vwap_pct,
     }
     ok = (
         gap_pct <= 4.0
@@ -152,8 +181,10 @@ def evaluate_sniper(row, ep, ref_now, force=False):
         and 5.0 <= pct <= 13.0
         and not is_10_uc
         and MIN_TURNOVER_CR <= t_cr <= MAX_TURNOVER_CR
+        and dist_vwap_pct is not None
+        and MIN_VWAP_PCT <= dist_vwap_pct <= MAX_VWAP_PCT
         and 'large' not in str(ep.get('cap_type') or '').lower()
-        and (ep.get('mcap_cr') is None or float(ep.get('mcap_cr')) <= MAX_MCAP_CR)
+        and mcap_ok
         and bool(ep.get('passed'))
     )
     return ok, metrics
@@ -210,14 +241,15 @@ def telegram(text):
 
 
 def _write_summary_csv(folder, state):
-    """Write a compact ~15 KB daily summary.csv with timing, movement, filings, and all 14 EP scores."""
+    """Write a compact ~15 KB daily summary.csv with timing, movement, VWAP, filings, and EP scores."""
     sent_map = {s.split(':')[0]: s.split(':')[1] for s in state.get('sent', [])}
     summary = state.get('summary') or {}
     if not summary:
         return
     fieldnames = [
         'symbol', 'alerted', 'first_seen', 'last_seen_top20', 'polls_top20',
-        'entry_ltp', 'entry_day_pct', 'peak_ltp', 'day_high', 'last_ltp',
+        'entry_ltp', 'entry_day_pct', 'entry_vwap', 'dist_vwap_pct',
+        'peak_ltp', 'day_high', 'last_ltp',
         'gain_to_peak_pct', 'gain_to_last_pct', 'max_dd_pct',
         'turnover_at_entry', 'dist_52w_high_pct', 'has_filing', 'filing_dt',
         'filing_desc', 'ep_status', 'ep_passed', 'ge14_passed', *PILLARS,
@@ -242,6 +274,8 @@ def _write_summary_csv(folder, state):
                 'polls_top20': s['polls_top20'],
                 'entry_ltp': entry,
                 'entry_day_pct': s.get('entry_day_pct', ''),
+                'entry_vwap': s.get('entry_vwap', ''),
+                'dist_vwap_pct': s.get('dist_vwap_pct', ''),
                 'peak_ltp': peak,
                 'day_high': s.get('day_high', peak),
                 'last_ltp': last,
@@ -339,12 +373,15 @@ def poll(session, rows, nse_get, now):
             ltp_f = float(ltp_val)
             s = state['summary'].get(sym)
             if s is None:
+                vwap_v, dist_v = compute_vwap_info(row)
                 s = {
                     'first_seen': stamp[11:19],
                     'last_seen_top20': stamp[11:19] if sym in current else '',
                     'polls_top20': 1 if sym in current else 0,
                     'entry_ltp': ltp_f,
                     'entry_day_pct': row.get('perChange', ''),
+                    'entry_vwap': vwap_v if vwap_v is not None else '',
+                    'dist_vwap_pct': dist_v if dist_v is not None else '',
                     'peak_ltp': ltp_f,
                     'min_ltp': ltp_f,
                     'day_high': float(row.get('high_price') or ltp_f),
@@ -412,6 +449,7 @@ def poll(session, rows, nse_get, now):
                 f"🎯 SNIPER BUY #{sniper_sent_count + 1}/{MAX_SNIPER_ALERTS} — DAY-1 ABSORPTION\n"
                 f"Stock: {sym} | {ref_now:%d-%b %H:%M:%S} IST\n"
                 f"Price: ₹{row['ltp']} (+{row['perChange']}%) | Turnover: {row.get('turnover', '?')}\n"
+                f"VWAP: ₹{metrics['vwap']} (LTP {metrics['dist_vwap_pct']:+}% above VWAP)\n"
                 f"Open≈Low: ₹{row['open_price']} / ₹{row['low_price']} (dip {metrics['dip_pct']}%, gap {metrics['gap_pct']:+}%, near high {metrics['near_hi_pct']}%)\n"
                 f"EP Quality/Value: Fund {f_sc}/10 | Val {v_sc}/2 | Prof {p_sc}/2 | Tech {t_sc}/10\n"
                 f"{filing_line}\n"
