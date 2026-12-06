@@ -1,20 +1,30 @@
-"""All-Securities Momentum + VWAP Breakout Sniper (EP-free gate, 1 morning + 1 afternoon alert/day)."""
+"""All-Securities Mid/Small-Cap Sniper: EP Quality/Value ON + NSE filings since prev close + Chartink 9:25-9:45 AM cross-match + full CSV logging."""
 import csv
 import datetime as dt
+import html as html_lib
 import json
 import os
+import re
 import time
 from pathlib import Path
 from urllib.parse import quote
 import requests
 
 ROOT = Path(os.getenv('RESEARCH_DIR', 'research'))
-MAX_MORNING_ALERTS = int(os.getenv('MAX_MORNING_ALERTS', '1'))     # 09:15 - 11:30 IST
+MAX_MORNING_ALERTS = int(os.getenv('MAX_MORNING_ALERTS', '1'))     # 09:20 - 11:30 IST
 MAX_AFTERNOON_ALERTS = int(os.getenv('MAX_AFTERNOON_ALERTS', '1')) # 11:30 - 14:45 IST
 MIN_TURNOVER_CR = float(os.getenv('MIN_TURNOVER_CR', '3.0'))
-MAX_MCAP_CR = float(os.getenv('MAX_MCAP_CR', '25000.0'))           # skip mega/large-caps
-MIN_VWAP_PCT = float(os.getenv('MIN_VWAP_PCT', '1.2'))             # sweet spot: +1.2% to +3.0% above VWAP
+MAX_TURNOVER_CR = float(os.getenv('MAX_TURNOVER_CR', '15.0'))      # exclude heavy large-cap turnover
+MAX_MCAP_CR = float(os.getenv('MAX_MCAP_CR', '20000.0'))           # mid & small cap only
+MIN_VWAP_PCT = float(os.getenv('MIN_VWAP_PCT', '1.0'))             # sweet spot: +1.0% to +3.0% above VWAP
 MAX_VWAP_PCT = float(os.getenv('MAX_VWAP_PCT', '3.0'))
+
+CHARTINK_URL = os.getenv(
+    'CHARTINK_URL',
+    'https://chartink.com/screener/copy-rajesh-intraday-buying-seen-in-the-past-15-minutes-3',
+)
+CHARTINK_START_HM = (9, 25)  # start polling at 09:25 IST
+CHARTINK_END_HM = (9, 45)    # covers 2-5 min free-tier delay through 09:30-09:45 IST
 
 THRESHOLDS = {
     'Fundamental Rating Breakdown': 6.6, 'Profitability': 1.9,
@@ -77,7 +87,13 @@ def parse_ratings(payload, symbol):
     complete = all(k in values for k in THRESHOLDS)
     f_score = (values.get('Fundamental Rating Breakdown') or {}).get('score')
     val_score = (values.get('Valuation') or {}).get('score')
-    passed = bool(f_score is not None and f_score >= 6.0 and (val_score is None or val_score >= 1.5))
+    prof_score = (values.get('Profitability') or {}).get('score')
+    passed = bool(
+        f_score is not None and val_score is not None and (
+            (f_score >= 6.0 and val_score >= 1.5)
+            or (f_score >= 7.5 and (prof_score or 0) >= 1.8 and val_score >= 1.4)
+        )
+    )
     return {
         'status': 'ok' if complete else 'ratings_missing',
         'values': values,
@@ -113,6 +129,66 @@ def ep_snapshot(symbol, name, timestamp):
     return result
 
 
+# ---------- Chartink screener fetch (HTTP + shared Playwright fallback) ----------
+def fetch_chartink_stocks(url=CHARTINK_URL, pw_fetcher=None):
+    """Return list of dicts [{'nsecode': ..., 'close': ..., 'per_chg': ..., 'volume': ...}] from Chartink."""
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                      '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-IN,en;q=0.9',
+    }
+    # Method 1: Fast HTTP CSRF + scan_clause extraction
+    try:
+        s = requests.Session()
+        r = s.get(url, headers=headers, timeout=15)
+        r.raise_for_status()
+        page_html = r.text
+        m_csrf = re.search(r'<meta\s+name=["\']csrf-token["\']\s+content=["\']([^"\']+)["\']', page_html)
+        csrf = m_csrf.group(1) if m_csrf else None
+
+        clause = os.getenv('CHARTINK_SCAN_CLAUSE', '').strip()
+        if not clause:
+            for pat in (
+                r'scan_clause["\']?\s*[:=]\s*["\'](\([^"\']+?\))["\']',
+                r':scan-clause=["\']([^"\']+)["\']',
+                r'&quot;scan_clause&quot;:&quot;([^&]+?)&quot;',
+            ):
+                mc = re.search(pat, page_html)
+                if mc:
+                    clause = html_lib.unescape(mc.group(1)).replace('\\/', '/')
+                    break
+
+        if csrf and clause:
+            pr = s.post(
+                'https://chartink.com/screener/process',
+                headers={
+                    **headers,
+                    'X-CSRF-TOKEN': csrf,
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'Referer': url,
+                },
+                data={'scan_clause': clause},
+                timeout=15,
+            )
+            if pr.status_code == 200:
+                rows = (pr.json() or {}).get('data')
+                if isinstance(rows, list):
+                    return rows
+    except Exception as exc:
+        print('chartink HTTP fetch warning:', type(exc).__name__, exc, flush=True)
+
+    # Method 2: Shared Playwright browser fallback (intercepts live /screener/process JSON)
+    if pw_fetcher is not None:
+        try:
+            rows = pw_fetcher(url)
+            if isinstance(rows, list):
+                return rows
+        except Exception as exc:
+            print('chartink Playwright fallback warning:', type(exc).__name__, exc, flush=True)
+
+    return []
+
+
 def compute_vwap_info(row):
     val = parse_scaled_num(row.get('turnover'))
     qty = parse_scaled_num(row.get('trade_quantity'))
@@ -128,9 +204,9 @@ def compute_vwap_info(row):
 
 
 def evaluate_sniper(row, ep, ref_now, force=False):
-    """EP-free Price + VWAP (+1.2% to +3.0%) + Near-High + Mid/Small-cap breakout check."""
+    """Mid/Small-Cap + EquityPandit Quality/Value ON + Open≈Low + VWAP (+1% to +3%)."""
     hm_now = (ref_now.hour, ref_now.minute)
-    if not force and not ((9, 15) <= hm_now <= (14, 45)):
+    if not force and not ((9, 20) <= hm_now <= (14, 45)):
         return False, None, {}
     slot = 'MORNING' if hm_now < (11, 30) else 'AFTERNOON'
     try:
@@ -169,14 +245,15 @@ def evaluate_sniper(row, ep, ref_now, force=False):
     }
     ok = (
         gap_pct <= 3.0
-        and dip_pct <= 1.2
+        and dip_pct <= 0.9
         and near_hi_pct <= 1.5
-        and 5.0 <= pct <= 12.0
+        and 5.0 <= pct <= 12.5
         and not is_10_uc
-        and t_cr >= MIN_TURNOVER_CR
+        and MIN_TURNOVER_CR <= t_cr <= MAX_TURNOVER_CR
         and dist_vwap_pct is not None
         and MIN_VWAP_PCT <= dist_vwap_pct <= MAX_VWAP_PCT
         and not_large
+        and bool(ep.get('passed'))
     )
     return ok, slot, metrics
 
@@ -194,6 +271,7 @@ def save_state(path, state):
 
 
 def prev_market_close(ref_now):
+    """Previous trading day's 15:30 IST (captures all evening/overnight/weekend NSE filings)."""
     d = ref_now.replace(hour=15, minute=30, second=0, microsecond=0) - dt.timedelta(days=1)
     while d.weekday() >= 5:
         d -= dt.timedelta(days=1)
@@ -231,17 +309,19 @@ def telegram(text):
 
 
 def _write_summary_csv(folder, state):
+    """Write complete ~15 KB daily summary.csv recording all metrics, Chartink match, filings, and 14 EP scores."""
     sent_map = {s.split(':')[0]: s.split(':')[1] for s in state.get('sent', [])}
     summary = state.get('summary') or {}
     if not summary:
         return
     fieldnames = [
-        'symbol', 'alerted', 'first_seen', 'last_seen_top20', 'polls_top20',
-        'entry_ltp', 'entry_day_pct', 'entry_vwap', 'dist_vwap_pct',
+        'symbol', 'alerted', 'in_chartink', 'chartink_time',
+        'first_seen', 'last_seen_top20', 'polls_top20',
+        'entry_ltp', 'entry_day_pct', 'gap_pct', 'dip_pct', 'entry_vwap', 'dist_vwap_pct',
         'peak_ltp', 'day_high', 'last_ltp',
         'gain_to_peak_pct', 'gain_to_last_pct', 'max_dd_pct',
-        'turnover_at_entry', 'dist_52w_high_pct', 'has_filing', 'filing_dt',
-        'filing_desc', 'ep_status', 'ep_passed', 'ge14_passed', *PILLARS,
+        'turnover_at_entry', 'dist_52w_high_pct', 'mcap_cr', 'cap_type',
+        'has_filing', 'filing_dt', 'filing_desc', 'ep_status', 'ep_passed', 'ge14_passed', *PILLARS,
     ]
     out_path = folder / 'summary.csv'
     tmp_path = out_path.with_suffix('.tmp')
@@ -258,11 +338,15 @@ def _write_summary_csv(folder, state):
             row = {
                 'symbol': sym,
                 'alerted': sent_map.get(sym, ''),
+                'in_chartink': 1 if s.get('in_chartink') else 0,
+                'chartink_time': s.get('chartink_time', ''),
                 'first_seen': s['first_seen'],
                 'last_seen_top20': s['last_seen_top20'],
                 'polls_top20': s['polls_top20'],
                 'entry_ltp': entry,
                 'entry_day_pct': s.get('entry_day_pct', ''),
+                'gap_pct': s.get('gap_pct', ''),
+                'dip_pct': s.get('dip_pct', ''),
                 'entry_vwap': s.get('entry_vwap', ''),
                 'dist_vwap_pct': s.get('dist_vwap_pct', ''),
                 'peak_ltp': peak,
@@ -273,6 +357,8 @@ def _write_summary_csv(folder, state):
                 'max_dd_pct': round((trough - entry) / entry * 100, 2) if entry else '',
                 'turnover_at_entry': s.get('turnover_at_entry', ''),
                 'dist_52w_high_pct': s.get('dist_52w_high_pct', ''),
+                'mcap_cr': s.get('mcap_cr', ''),
+                'cap_type': s.get('cap_type', ''),
                 'has_filing': 1 if s.get('filing_dt') else 0,
                 'filing_dt': s.get('filing_dt', ''),
                 'filing_desc': s.get('filing_desc', ''),
@@ -286,7 +372,87 @@ def _write_summary_csv(folder, state):
     tmp_path.replace(out_path)
 
 
-def poll(session, rows, nse_get, now):
+def _check_chartink_matches(ref_now, state, current, snapshots, filings, folder, force=False, pw_fetcher=None):
+    """Poll Chartink around 09:25-09:45 IST (handles 2-5 min free delay) and send separate Telegram alert on match."""
+    hm_now = (ref_now.hour, ref_now.minute)
+    if not force and not (CHARTINK_START_HM <= hm_now <= CHARTINK_END_HM):
+        return
+    ci_rows = fetch_chartink_stocks(CHARTINK_URL, pw_fetcher=pw_fetcher)
+    if not ci_rows:
+        return
+    ci_syms = {}
+    for x in ci_rows:
+        sym = str(x.get('nsecode') or x.get('symbol') or '').strip().upper()
+        if sym:
+            ci_syms[sym] = x
+    if not ci_syms:
+        return
+
+    state.setdefault('chartink_alerted', [])
+    tracked_upper = {k.upper(): k for k in state['tracked']}
+    matched_all = [tracked_upper[s] for s in ci_syms if s in tracked_upper]
+    new_matches = [sym for sym in matched_all if sym not in state['chartink_alerted']]
+
+    # Mark in summary.csv for analysis
+    t_str = ref_now.strftime('%H:%M:%S')
+    for sym in matched_all:
+        if sym in state['summary']:
+            state['summary'][sym]['in_chartink'] = True
+            if not state['summary'][sym].get('chartink_time'):
+                state['summary'][sym]['chartink_time'] = t_str
+
+    if not new_matches:
+        return
+
+    # Filter out large-caps from the alert list if EP metadata confirms Large Cap
+    lines = [
+        f"🔍 CHARTINK MATCH FOUND ({ref_now:%d-%b %H:%M:%S} IST)",
+        f"Chartink stocks: {len(ci_syms)} | Matched NSE Top-20 Gainers: {len(new_matches)}",
+        "",
+    ]
+    alerted_now = []
+    for sym in new_matches:
+        row = current.get(sym) or (state['tracked'].get(sym) or {}).get('first_row') or {}
+        ep = snapshots.get(sym) or {}
+        s_rec = state['summary'].get(sym) or {}
+        cap_type = str(ep.get('cap_type') or s_rec.get('cap_type') or '').lower()
+        if 'large' in cap_type:
+            continue
+        vals = ep.get('values') or {}
+        f_sc = (vals.get('Fundamental Rating Breakdown') or {}).get('score') or (s_rec.get('ep_vals') or {}).get('Fundamental Rating Breakdown')
+        v_sc = (vals.get('Valuation') or {}).get('score') or (s_rec.get('ep_vals') or {}).get('Valuation')
+        t_sc = (vals.get('Technical Rating Breakdown') or {}).get('score') or (s_rec.get('ep_vals') or {}).get('Technical Rating Breakdown')
+        ep_ok = bool(ep.get('passed') or s_rec.get('ep_passed'))
+        vwap, dist_v = compute_vwap_info(row)
+        vwap_txt = f"VWAP {dist_v:+}%" if dist_v is not None else "VWAP ?"
+        ep_txt = f"EP {'✅' if ep_ok else '⚠️'} F:{f_sc or '?'} V:{v_sc or '?'} T:{t_sc or '?'}"
+        f_list = filings.get(sym.upper(), [])
+        fil_txt = f" | 📰 {f_list[0].get('desc', '')[:40]}" if f_list else ""
+        lines.append(
+            f"• {sym}: ₹{row.get('ltp', '?')} (+{row.get('perChange', '?')}%) | T:{row.get('turnover', '?')} | {vwap_txt} | {ep_txt}{fil_txt}"
+        )
+        alerted_now.append(sym)
+
+    if not alerted_now:
+        return
+
+    lines.append("")
+    lines.append(f"Screener: {CHARTINK_URL}")
+    try:
+        telegram("\n".join(lines))
+    except Exception as exc:
+        append(folder / 'delivery.jsonl', {'observed_at': ref_now.isoformat(), 'key': 'CHARTINK_MATCH', 'error': type(exc).__name__})
+    else:
+        state['chartink_alerted'].extend(alerted_now)
+        append(folder / 'chartink_matches.jsonl', {
+            'observed_at': ref_now.isoformat(),
+            'chartink_count': len(ci_syms),
+            'chartink_symbols': sorted(ci_syms.keys()),
+            'matched_symbols': alerted_now,
+        })
+
+
+def poll(session, rows, nse_get, now, chartink_pw_fetcher=None):
     ref_now = now()
     stamp = ref_now.isoformat()
     day = stamp[:10]
@@ -351,6 +517,8 @@ def poll(session, rows, nse_get, now):
         ep = snapshots.get(sym) or {
             'status': state['summary'].get(sym, {}).get('ep_status', 'cached'),
             'passed': state['summary'].get(sym, {}).get('ep_passed', False),
+            'mcap_cr': state['summary'].get(sym, {}).get('mcap_cr'),
+            'cap_type': state['summary'].get(sym, {}).get('cap_type', ''),
             'values': {},
         }
         matches = filings.get(sym.upper(), [])
@@ -363,12 +531,20 @@ def poll(session, rows, nse_get, now):
             s = state['summary'].get(sym)
             if s is None:
                 vwap_v, dist_v = compute_vwap_info(row)
+                try:
+                    op_f, lo_f, prev_f = float(row['open_price']), float(row['low_price']), float(row['prev_price'])
+                    gap_v = round((op_f - prev_f) / prev_f * 100.0, 2) if prev_f else ''
+                    dip_v = round((op_f - lo_f) / op_f * 100.0, 2) if op_f else ''
+                except Exception:
+                    gap_v, dip_v = '', ''
                 s = {
                     'first_seen': stamp[11:19],
                     'last_seen_top20': stamp[11:19] if sym in current else '',
                     'polls_top20': 1 if sym in current else 0,
                     'entry_ltp': ltp_f,
                     'entry_day_pct': row.get('perChange', ''),
+                    'gap_pct': gap_v,
+                    'dip_pct': dip_v,
                     'entry_vwap': vwap_v if vwap_v is not None else '',
                     'dist_vwap_pct': dist_v if dist_v is not None else '',
                     'peak_ltp': ltp_f,
@@ -377,11 +553,15 @@ def poll(session, rows, nse_get, now):
                     'last_ltp': ltp_f,
                     'turnover_at_entry': row.get('turnover', ''),
                     'dist_52w_high_pct': round(float(row['nearWKH']), 2) if row.get('nearWKH') is not None else '',
+                    'mcap_cr': ep.get('mcap_cr', ''),
+                    'cap_type': ep.get('cap_type', ''),
                     'filing_dt': '',
                     'filing_desc': '',
                     'ep_status': '',
                     'ep_passed': False,
                     'ep_vals': {},
+                    'in_chartink': False,
+                    'chartink_time': '',
                 }
                 state['summary'][sym] = s
             else:
@@ -395,7 +575,11 @@ def poll(session, rows, nse_get, now):
                 s['last_ltp'] = ltp_f
             if matches and not s.get('filing_dt'):
                 s['filing_dt'] = matches[0].get('an_dt', '')
-                s['filing_desc'] = (matches[0].get('desc') or '')[:60]
+                s['filing_desc'] = (matches[0].get('desc') or '')[:80]
+            if ep.get('mcap_cr') and not s.get('mcap_cr'):
+                s['mcap_cr'] = ep.get('mcap_cr')
+            if ep.get('cap_type') and not s.get('cap_type'):
+                s['cap_type'] = ep.get('cap_type')
             if ep.get('status') == 'ok':
                 s['ep_status'] = 'ok'
                 s['ep_passed'] = bool(ep.get('passed'))
@@ -415,6 +599,7 @@ def poll(session, rows, nse_get, now):
                 'ep_passed': bool(ep.get('passed')),
                 'ep_scores': {k: v.get('score') for k, v in (ep.get('values') or {}).items()},
                 'filing_dt': matches[0].get('an_dt') if matches else None,
+                'filing_desc': (matches[0].get('desc') or '')[:80] if matches else None,
                 'category': category,
             })
 
@@ -423,28 +608,29 @@ def poll(session, rows, nse_get, now):
         )
         if is_sniper and sym not in already_sent_syms and slot_ok:
             vals = ep.get('values') or {}
-            if vals:
-                f_sc = (vals.get('Fundamental Rating Breakdown') or {}).get('score', '?')
-                v_sc = (vals.get('Valuation') or {}).get('score', '?')
-                p_sc = (vals.get('Profitability') or {}).get('score', '?')
-                t_sc = (vals.get('Technical Rating Breakdown') or {}).get('score', '?')
-                ep_line = f"📊 EP (info): Fund {f_sc}/10 | Val {v_sc}/2 | Prof {p_sc}/2 | Tech {t_sc}/10"
-            else:
-                ep_line = "📊 EP (info): unavailable"
+            f_sc = (vals.get('Fundamental Rating Breakdown') or {}).get('score', '?')
+            v_sc = (vals.get('Valuation') or {}).get('score', '?')
+            p_sc = (vals.get('Profitability') or {}).get('score', '?')
+            t_sc = (vals.get('Technical Rating Breakdown') or {}).get('score', '?')
             sl = round(float(row['ltp']) * 0.975, 2)
             t1 = round(float(row['ltp']) * 1.05, 2)
             t2 = round(float(row['ltp']) * 1.08, 2)
-            filing_line = (
-                f"📰 NSE Filing: {matches[0].get('desc', '')} ({matches[0].get('an_dt', '')})"
-                if matches else "📰 NSE Filing: None (pure volume breakout)"
-            )
+            if matches:
+                f0 = matches[0]
+                filing_line = (
+                    f"📰 NSE Filing: {f0.get('desc', '')} ({f0.get('an_dt', '')})\n"
+                    f"   {(f0.get('attchmntText') or '')[:180]}"
+                )
+            else:
+                filing_line = "📰 NSE Filing (since prev close): None (pure volume breakout)"
+
             text = (
-                f"🎯 SNIPER BUY ({slot}) — MOMENTUM BREAKOUT\n"
+                f"🎯 SNIPER BUY ({slot}) — MID/SMALL-CAP + EP QUALITY\n"
                 f"Stock: {sym} | {ref_now:%d-%b %H:%M:%S} IST\n"
                 f"Price: ₹{row['ltp']} (+{row['perChange']}%) | Turnover: {row.get('turnover', '?')}\n"
                 f"VWAP: ₹{metrics['vwap']} (LTP {metrics['dist_vwap_pct']:+}% above VWAP)\n"
                 f"Open/Low: ₹{row['open_price']} / ₹{row['low_price']} (dip {metrics['dip_pct']}%, gap {metrics['gap_pct']:+}%, near high {metrics['near_hi_pct']}%)\n"
-                f"{ep_line}\n"
+                f"✅ EP Rating: Fund {f_sc}/10 | Val {v_sc}/2 | Prof {p_sc}/2 | Tech {t_sc}/10\n"
                 f"{filing_line}\n"
                 f"🎯 Ref levels: Target +5% ₹{t1} / +8% ₹{t2} | SL (-2.5%) ₹{sl}\n"
                 f"{ep.get('url', '')}"
@@ -462,6 +648,15 @@ def poll(session, rows, nse_get, now):
                 else:
                     afternoon_sent += 1
                 save_state(state_path, state)
+
+    # Separate Chartink 09:25-09:45 IST cross-match alert (handles 2-5 min free delay)
+    try:
+        _check_chartink_matches(
+            ref_now, state, current, snapshots, filings, folder,
+            force=force, pw_fetcher=chartink_pw_fetcher,
+        )
+    except Exception as exc:
+        print('chartink check failed:', type(exc).__name__, exc, flush=True)
 
     _write_summary_csv(folder, state)
     save_state(state_path, state)
