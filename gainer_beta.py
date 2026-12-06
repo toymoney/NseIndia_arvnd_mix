@@ -1,4 +1,4 @@
-"""All-Securities Day-1 Absorption Sniper (mid/small-cap + VWAP sweet spot + max 2 alerts/day)."""
+"""All-Securities Momentum + VWAP Breakout Sniper (EP-free gate, 1 morning + 1 afternoon alert/day)."""
 import csv
 import datetime as dt
 import json
@@ -9,13 +9,12 @@ from urllib.parse import quote
 import requests
 
 ROOT = Path(os.getenv('RESEARCH_DIR', 'research'))
-MAX_SNIPER_ALERTS = int(os.getenv('MAX_SNIPER_ALERTS', '2'))   # cap to 1-2 high-conviction buys/day
+MAX_MORNING_ALERTS = int(os.getenv('MAX_MORNING_ALERTS', '1'))     # 09:15 - 11:30 IST
+MAX_AFTERNOON_ALERTS = int(os.getenv('MAX_AFTERNOON_ALERTS', '1')) # 11:30 - 14:45 IST
 MIN_TURNOVER_CR = float(os.getenv('MIN_TURNOVER_CR', '3.0'))
-MAX_TURNOVER_CR = float(os.getenv('MAX_TURNOVER_CR', '15.0'))  # exclude heavy large-caps
-MAX_MCAP_CR = float(os.getenv('MAX_MCAP_CR', '20000.0'))       # mid & small cap only
-MIN_VWAP_PCT = float(os.getenv('MIN_VWAP_PCT', '1.0'))         # sweet spot: +1% to +3% above VWAP
+MAX_MCAP_CR = float(os.getenv('MAX_MCAP_CR', '25000.0'))           # skip mega/large-caps
+MIN_VWAP_PCT = float(os.getenv('MIN_VWAP_PCT', '1.2'))             # sweet spot: +1.2% to +3.0% above VWAP
 MAX_VWAP_PCT = float(os.getenv('MAX_VWAP_PCT', '3.0'))
-SNIPER_END_HM = (10, 30)                                       # morning window: 09:15 - 10:30 IST
 
 THRESHOLDS = {
     'Fundamental Rating Breakdown': 6.6, 'Profitability': 1.9,
@@ -32,7 +31,6 @@ API = 'https://uapi.equitypandit.com/serve/api/v1/market-scans/stocks'
 
 
 def all_security_rows(payload):
-    # Never substitute F&O or an index when the required group is unavailable.
     group = payload.get('allSec')
     if not isinstance(group, dict) or not isinstance(group.get('data'), list):
         raise ValueError('NSE All Securities (allSec) missing; refusing index fallback')
@@ -79,14 +77,7 @@ def parse_ratings(payload, symbol):
     complete = all(k in values for k in THRESHOLDS)
     f_score = (values.get('Fundamental Rating Breakdown') or {}).get('score')
     val_score = (values.get('Valuation') or {}).get('score')
-    prof_score = (values.get('Profitability') or {}).get('score')
-    # Quality + Value gate learned from SAKSOFT/SOLEX/TRIVENI/CARRARO (no Technical block)
-    passed = bool(
-        f_score is not None and val_score is not None and (
-            (f_score >= 6.0 and val_score >= 1.5)
-            or (f_score >= 7.5 and (prof_score or 0) >= 1.8 and val_score >= 1.4)
-        )
-    )
+    passed = bool(f_score is not None and f_score >= 6.0 and (val_score is None or val_score >= 1.5))
     return {
         'status': 'ok' if complete else 'ratings_missing',
         'values': values,
@@ -137,10 +128,11 @@ def compute_vwap_info(row):
 
 
 def evaluate_sniper(row, ep, ref_now, force=False):
-    """Day-1 Open≈Low Absorption + Mid/Small-cap Turnover + VWAP Sweet Spot + EP Quality/Value."""
+    """EP-free Price + VWAP (+1.2% to +3.0%) + Near-High + Mid/Small-cap breakout check."""
     hm_now = (ref_now.hour, ref_now.minute)
-    if not force and not ((9, 15) <= hm_now <= SNIPER_END_HM):
-        return False, {}
+    if not force and not ((9, 15) <= hm_now <= (14, 45)):
+        return False, None, {}
+    slot = 'MORNING' if hm_now < (11, 30) else 'AFTERNOON'
     try:
         op = float(row['open_price'])
         lo = float(row['low_price'])
@@ -149,9 +141,9 @@ def evaluate_sniper(row, ep, ref_now, force=False):
         prev = float(row['prev_price'])
         pct = float(row['perChange'])
     except (KeyError, TypeError, ValueError):
-        return False, {}
+        return False, slot, {}
     if op <= 0 or hi <= 0 or prev <= 0:
-        return False, {}
+        return False, slot, {}
 
     t_cr = parse_turnover_cr(row.get('turnover'))
     gap_pct = (op - prev) / prev * 100.0
@@ -165,6 +157,7 @@ def evaluate_sniper(row, ep, ref_now, force=False):
         mcap_ok = (mcap_val is None or float(mcap_val) <= MAX_MCAP_CR)
     except (TypeError, ValueError):
         mcap_ok = True
+    not_large = ('large' not in str(ep.get('cap_type') or '').lower()) and mcap_ok
 
     metrics = {
         't_cr': round(t_cr, 2),
@@ -175,19 +168,17 @@ def evaluate_sniper(row, ep, ref_now, force=False):
         'dist_vwap_pct': dist_vwap_pct,
     }
     ok = (
-        gap_pct <= 4.0
-        and dip_pct <= 0.35
+        gap_pct <= 3.0
+        and dip_pct <= 1.2
         and near_hi_pct <= 1.5
-        and 5.0 <= pct <= 13.0
+        and 5.0 <= pct <= 12.0
         and not is_10_uc
-        and MIN_TURNOVER_CR <= t_cr <= MAX_TURNOVER_CR
+        and t_cr >= MIN_TURNOVER_CR
         and dist_vwap_pct is not None
         and MIN_VWAP_PCT <= dist_vwap_pct <= MAX_VWAP_PCT
-        and 'large' not in str(ep.get('cap_type') or '').lower()
-        and mcap_ok
-        and bool(ep.get('passed'))
+        and not_large
     )
-    return ok, metrics
+    return ok, slot, metrics
 
 
 def append(path, row):
@@ -203,7 +194,6 @@ def save_state(path, state):
 
 
 def prev_market_close(ref_now):
-    """Previous trading day's 15:30 IST (so evening/overnight/weekend filings count for today)."""
     d = ref_now.replace(hour=15, minute=30, second=0, microsecond=0) - dt.timedelta(days=1)
     while d.weekday() >= 5:
         d -= dt.timedelta(days=1)
@@ -241,7 +231,6 @@ def telegram(text):
 
 
 def _write_summary_csv(folder, state):
-    """Write a compact ~15 KB daily summary.csv with timing, movement, VWAP, filings, and EP scores."""
     sent_map = {s.split(':')[0]: s.split(':')[1] for s in state.get('sent', [])}
     summary = state.get('summary') or {}
     if not summary:
@@ -321,7 +310,6 @@ def poll(session, rows, nse_get, now):
     except Exception as exc:
         filings, filing_error = {}, type(exc).__name__
 
-    # Compact cycle log (keeps daily zip under ~2 MB)
     append(folder / 'cycles.jsonl', {
         'observed_at': stamp,
         'group': 'allSec',
@@ -342,7 +330,9 @@ def poll(session, rows, nse_get, now):
         futures = {sym: pool.submit(ep_snapshot, sym, '', now().isoformat()) for sym in to_fetch}
         snapshots = {sym: future.result() for sym, future in futures.items()}
 
-    sniper_sent_count = sum(1 for k in state['sent'] if k.endswith(':SNIPER_BUY'))
+    morning_sent = sum(1 for k in state['sent'] if k.endswith(':SNIPER_MORNING'))
+    afternoon_sent = sum(1 for k in state['sent'] if k.endswith(':SNIPER_AFTERNOON'))
+    already_sent_syms = {k.split(':')[0] for k in state['sent']}
     quote_blocked = False
 
     for sym in state['tracked']:
@@ -364,10 +354,9 @@ def poll(session, rows, nse_get, now):
             'values': {},
         }
         matches = filings.get(sym.upper(), [])
-        is_sniper, metrics = evaluate_sniper(row, ep, ref_now, force=force) if sym in current else (False, {})
-        category = 'SNIPER_BUY' if is_sniper else None
+        is_sniper, slot, metrics = evaluate_sniper(row, ep, ref_now, force=force) if sym in current else (False, None, {})
+        category = f'SNIPER_{slot}' if is_sniper else None
 
-        # Update rolling summary for summary.csv
         ltp_val = row.get('ltp')
         if ltp_val is not None:
             ltp_f = float(ltp_val)
@@ -429,40 +418,49 @@ def poll(session, rows, nse_get, now):
                 'category': category,
             })
 
-        key = f'{sym}:SNIPER_BUY'
-        if is_sniper and key not in state['sent'] and sniper_sent_count < MAX_SNIPER_ALERTS:
+        slot_ok = (slot == 'MORNING' and morning_sent < MAX_MORNING_ALERTS) or (
+            slot == 'AFTERNOON' and afternoon_sent < MAX_AFTERNOON_ALERTS
+        )
+        if is_sniper and sym not in already_sent_syms and slot_ok:
             vals = ep.get('values') or {}
-            f_sc = (vals.get('Fundamental Rating Breakdown') or {}).get('score', '?')
-            t_sc = (vals.get('Technical Rating Breakdown') or {}).get('score', '?')
-            v_sc = (vals.get('Valuation') or {}).get('score', '?')
-            p_sc = (vals.get('Profitability') or {}).get('score', '?')
-            sl = round(float(row['ltp']) * 0.985, 2)
-            t1 = round(float(row['ltp']) * 1.03, 2)
-            t2 = round(float(row['ltp']) * 1.05, 2)
-            if matches:
-                f0 = matches[0]
-                filing_line = f"📰 NSE Filing: {f0.get('desc', '')} ({f0.get('an_dt', '')})"
+            if vals:
+                f_sc = (vals.get('Fundamental Rating Breakdown') or {}).get('score', '?')
+                v_sc = (vals.get('Valuation') or {}).get('score', '?')
+                p_sc = (vals.get('Profitability') or {}).get('score', '?')
+                t_sc = (vals.get('Technical Rating Breakdown') or {}).get('score', '?')
+                ep_line = f"📊 EP (info): Fund {f_sc}/10 | Val {v_sc}/2 | Prof {p_sc}/2 | Tech {t_sc}/10"
             else:
-                filing_line = "📰 NSE Filing: None (pure volume absorption breakout)"
-
+                ep_line = "📊 EP (info): unavailable"
+            sl = round(float(row['ltp']) * 0.975, 2)
+            t1 = round(float(row['ltp']) * 1.05, 2)
+            t2 = round(float(row['ltp']) * 1.08, 2)
+            filing_line = (
+                f"📰 NSE Filing: {matches[0].get('desc', '')} ({matches[0].get('an_dt', '')})"
+                if matches else "📰 NSE Filing: None (pure volume breakout)"
+            )
             text = (
-                f"🎯 SNIPER BUY #{sniper_sent_count + 1}/{MAX_SNIPER_ALERTS} — DAY-1 ABSORPTION\n"
+                f"🎯 SNIPER BUY ({slot}) — MOMENTUM BREAKOUT\n"
                 f"Stock: {sym} | {ref_now:%d-%b %H:%M:%S} IST\n"
                 f"Price: ₹{row['ltp']} (+{row['perChange']}%) | Turnover: {row.get('turnover', '?')}\n"
                 f"VWAP: ₹{metrics['vwap']} (LTP {metrics['dist_vwap_pct']:+}% above VWAP)\n"
-                f"Open≈Low: ₹{row['open_price']} / ₹{row['low_price']} (dip {metrics['dip_pct']}%, gap {metrics['gap_pct']:+}%, near high {metrics['near_hi_pct']}%)\n"
-                f"EP Quality/Value: Fund {f_sc}/10 | Val {v_sc}/2 | Prof {p_sc}/2 | Tech {t_sc}/10\n"
+                f"Open/Low: ₹{row['open_price']} / ₹{row['low_price']} (dip {metrics['dip_pct']}%, gap {metrics['gap_pct']:+}%, near high {metrics['near_hi_pct']}%)\n"
+                f"{ep_line}\n"
                 f"{filing_line}\n"
-                f"🎯 Ref levels: Target +3% ₹{t1} / +5% ₹{t2} | Strict SL (-1.5%) ₹{sl}\n"
+                f"🎯 Ref levels: Target +5% ₹{t1} / +8% ₹{t2} | SL (-2.5%) ₹{sl}\n"
                 f"{ep.get('url', '')}"
             )
+            key = f'{sym}:{category}'
             try:
                 telegram(text)
             except Exception as exc:
                 append(folder / 'delivery.jsonl', {'observed_at': now().isoformat(), 'key': key, 'error': type(exc).__name__})
             else:
                 state['sent'].append(key)
-                sniper_sent_count += 1
+                already_sent_syms.add(sym)
+                if slot == 'MORNING':
+                    morning_sent += 1
+                else:
+                    afternoon_sent += 1
                 save_state(state_path, state)
 
     _write_summary_csv(folder, state)
