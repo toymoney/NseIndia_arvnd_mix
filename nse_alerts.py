@@ -662,13 +662,52 @@ def poll_arvind():
             arvind_today[p["stock"]] = p
 
 
+
+def fetch_chartink_playwright(url):
+    """Use shared Playwright browser to intercept Chartink's live /screener/process JSON."""
+    browser = _ensure_browser()
+    ctx = browser.new_context(user_agent=UA, locale="en-IN", viewport={"width": 1366, "height": 900})
+    page = ctx.new_page()
+    captured = []
+
+    def on_resp(resp):
+        if "/screener/process" in resp.url and resp.status == 200:
+            try:
+                data = resp.json()
+                if isinstance(data, dict) and isinstance(data.get("data"), list):
+                    captured.extend(data["data"])
+            except Exception:
+                pass
+
+    page.on("response", on_resp)
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=25000)
+        page.wait_for_timeout(4500)
+        if not captured:
+            # Fallback: parse visible DataTables rows if XHR already completed
+            rows = page.evaluate("""() => {
+                const trs = Array.from(document.querySelectorAll('table tbody tr'));
+                return trs.map(tr => {
+                    const tds = Array.from(tr.querySelectorAll('td')).map(td => td.innerText.trim());
+                    return tds.length >= 3 ? { nsecode: tds[2] } : null;
+                }).filter(Boolean);
+            }""")
+            if rows:
+                captured.extend(rows)
+        return captured
+    finally:
+        try:
+            ctx.close()
+        except Exception:
+            pass
+
 def poll_nse():
     global rows, hot
     from gainer_beta import poll
     s = nse_session()
     rows = gainers(s)
     log(f"nse gainers ok: {len(rows)} rows")
-    poll(s, rows, nse_get, now)
+    poll(s, rows, nse_get, now, chartink_pw_fetcher=fetch_chartink_playwright)
 
 
 # ---------- main loop ----------
