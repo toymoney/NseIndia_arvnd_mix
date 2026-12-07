@@ -25,7 +25,7 @@ CHARTINK_URL = os.getenv(
 )
 CHARTINK_FETCH_START = (9, 28)  # capture 9:25 AM Chartink list once (with ~3 min free-tier delay)
 CHARTINK_FETCH_END = (9, 33)    # never re-fetch Chartink after this
-CHARTINK_MATCH_END = (9, 45)    # keep matching NSE Top-20 against the FROZEN 9:25 AM list until 9:45 IST
+CHARTINK_MATCH_END = (14, 45)   # match live NSE Top-20 against the FROZEN 9:25 AM list all day until 14:45 IST
 
 THRESHOLDS = {
     'Fundamental Rating Breakdown': 6.6, 'Profitability': 1.9,
@@ -190,6 +190,71 @@ def fetch_chartink_stocks(url=CHARTINK_URL, pw_fetcher=None):
     return []
 
 
+
+_vol3m_cache = {}
+
+
+def check_3m_vol_pattern(symbol, day_str):
+    """
+    Check 09:15 (C1), 09:18 (C2), 09:21 (C3) 3-min opening candle volume pattern via yfinance.
+    Returns dict: {ok, exact_c123, c1_vol, c2_vol, c3_vol, c1_pct, note}
+    Pattern: C1 modest (<=3% gain) + C2 < C1 (quiet pause) + C3 (or C4-C5) > C1 (volume surge).
+    """
+    key = (symbol.upper(), day_str)
+    if key in _vol3m_cache:
+        return _vol3m_cache[key]
+    res = {'ok': False, 'exact_c123': False, 'c1_vol': '', 'c2_vol': '', 'c3_vol': '', 'c1_pct': '', 'note': 'unavailable'}
+    try:
+        import yfinance as yf
+        df = yf.download(f'{symbol.upper()}.NS', period='2d', interval='1m', progress=False, auto_adjust=False)
+        if df is None or df.empty:
+            _vol3m_cache[key] = res
+            return res
+        if hasattr(df.columns, 'levels'):
+            df.columns = df.columns.get_level_values(0)
+        if df.index.tz is None:
+            df.index = df.index.tz_localize('UTC').tz_convert('Asia/Kolkata')
+        else:
+            df.index = df.index.tz_convert('Asia/Kolkata')
+        today_df = df[df.index.strftime('%Y-%m-%d') == day_str]
+        if len(today_df) < 9:
+            _vol3m_cache[key] = res
+            return res
+        bars3 = today_df.resample('3min', origin='start_day', offset='15min').agg({
+            'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'
+        }).dropna()
+        bars3 = bars3[(bars3.index.hour == 9) & (bars3.index.minute >= 15)]
+        if len(bars3) < 3:
+            _vol3m_cache[key] = res
+            return res
+        c1, c2, c3 = bars3.iloc[0], bars3.iloc[1], bars3.iloc[2]
+        v1, v2, v3 = float(c1['Volume']), float(c2['Volume']), float(c3['Volume'])
+        c1_op, c1_cl = float(c1['Open']), float(c1['Close'])
+        c1_pct = round((c1_cl - c1_op) / c1_op * 100.0, 2) if c1_op > 0 else 0.0
+        max_v35 = max(float(bars3.iloc[i]['Volume']) for i in range(2, min(5, len(bars3))))
+        exact_c123 = (v1 > 0 and v2 < v1 and v3 > v1)
+        dip_surge = (v1 > 0 and v2 < v1 and max_v35 > v1)
+        not_blowoff = (c1_pct <= 3.0)
+        ok = bool(dip_surge and not_blowoff)
+        note = 'exact C1>C2 & C3>C1' if (exact_c123 and not_blowoff) else (
+            'dip+surge (C2<C1, C3-5>C1)' if ok else (
+                f'C1 blowoff ({c1_pct:+}%)' if not not_blowoff else 'no C1>C2<C3 surge'
+            )
+        )
+        res = {
+            'ok': ok,
+            'exact_c123': exact_c123,
+            'c1_vol': int(v1),
+            'c2_vol': int(v2),
+            'c3_vol': int(v3),
+            'c1_pct': c1_pct,
+            'note': note,
+        }
+    except Exception as exc:
+        res['note'] = f'err:{type(exc).__name__}'
+    _vol3m_cache[key] = res
+    return res
+
 def compute_vwap_info(row):
     val = parse_scaled_num(row.get('turnover'))
     qty = parse_scaled_num(row.get('trade_quantity'))
@@ -204,7 +269,7 @@ def compute_vwap_info(row):
     return round(vwap, 2), round(dist_pct, 2)
 
 
-def evaluate_sniper(row, ep, ref_now, force=False):
+def evaluate_sniper(row, ep, ref_now, force=False, polls_top20=1, prev_ltp=None):
     """Mid/Small-Cap + EquityPandit Quality/Value ON + Open≈Low + VWAP (+1% to +3%)."""
     hm_now = (ref_now.hour, ref_now.minute)
     if not force and not ((9, 20) <= hm_now <= (14, 45)):
@@ -244,11 +309,14 @@ def evaluate_sniper(row, ep, ref_now, force=False):
         'vwap': vwap,
         'dist_vwap_pct': dist_vwap_pct,
     }
+    confirmed = force or (polls_top20 >= 2 and prev_ltp is not None and ltp >= float(prev_ltp))
     ok = (
-        gap_pct <= 3.0
+        confirmed
+        and gap_pct <= 3.0
         and dip_pct <= 0.9
-        and near_hi_pct <= 1.5
-        and 5.0 <= pct <= 12.5
+        and ltp >= 20.0
+        and near_hi_pct <= 1.0
+        and 5.0 <= pct <= 9.0
         and not is_10_uc
         and MIN_TURNOVER_CR <= t_cr <= MAX_TURNOVER_CR
         and dist_vwap_pct is not None
@@ -316,7 +384,7 @@ def _write_summary_csv(folder, state):
     if not summary:
         return
     fieldnames = [
-        'symbol', 'alerted', 'in_chartink', 'chartink_time',
+        'symbol', 'alerted', 'in_chartink', 'chartink_time', 'vol3m_ok', 'vol_c1', 'vol_c2', 'vol_c3', 'c1_pct',
         'first_seen', 'last_seen_top20', 'polls_top20',
         'entry_ltp', 'entry_day_pct', 'gap_pct', 'dip_pct', 'entry_vwap', 'dist_vwap_pct',
         'peak_ltp', 'day_high', 'last_ltp',
@@ -341,6 +409,11 @@ def _write_summary_csv(folder, state):
                 'alerted': sent_map.get(sym, ''),
                 'in_chartink': 1 if s.get('in_chartink') else 0,
                 'chartink_time': s.get('chartink_time', ''),
+                'vol3m_ok': 1 if s.get('vol3m_ok') else 0,
+                'vol_c1': s.get('vol_c1', ''),
+                'vol_c2': s.get('vol_c2', ''),
+                'vol_c3': s.get('vol_c3', ''),
+                'c1_pct': s.get('c1_pct', ''),
                 'first_seen': s['first_seen'],
                 'last_seen_top20': s['last_seen_top20'],
                 'polls_top20': s['polls_top20'],
@@ -432,6 +505,27 @@ def _check_chartink_matches(ref_now, state, current, snapshots, filings, folder,
         cap_type = str(ep.get('cap_type') or s_rec.get('cap_type') or '').lower()
         if 'large' in cap_type:
             continue
+        if not force:
+            try:
+                ci_ltp = float(row.get('ltp', 0))
+                ci_hi = float(row.get('high_price', 0))
+                ci_pct = float(row.get('perChange', 99))
+                ci_tcr = parse_turnover_cr(row.get('turnover'))
+                ci_nhi = (ci_hi - ci_ltp) / ci_hi * 100.0 if ci_hi > 0 else 99.0
+                ci_polls = int(s_rec.get('polls_top20', 0))
+                ci_prev = s_rec.get('prev_ltp')
+                if not (
+                    sym in current
+                    and ci_polls >= 2
+                    and ci_prev is not None and ci_ltp >= float(ci_prev)
+                    and ci_ltp >= 20.0
+                    and ci_pct <= 9.0
+                    and ci_nhi <= 1.0
+                    and ci_tcr <= 25.0
+                ):
+                    continue
+            except Exception:
+                continue
         vals = ep.get('values') or {}
         f_sc = (vals.get('Fundamental Rating Breakdown') or {}).get('score') or (s_rec.get('ep_vals') or {}).get('Fundamental Rating Breakdown')
         v_sc = (vals.get('Valuation') or {}).get('score') or (s_rec.get('ep_vals') or {}).get('Valuation')
@@ -442,8 +536,17 @@ def _check_chartink_matches(ref_now, state, current, snapshots, filings, folder,
         ep_txt = f"EP {'✅' if ep_ok else '⚠️'} F:{f_sc or '?'} V:{v_sc or '?'} T:{t_sc or '?'}"
         f_list = filings.get(sym.upper(), [])
         fil_txt = f" | 📰 {f_list[0].get('desc', '')[:40]}" if f_list else ""
+        v3 = check_3m_vol_pattern(sym, ref_now.strftime('%Y-%m-%d'))
+        if sym in state['summary']:
+            state['summary'][sym].update({
+                'vol3m_ok': v3['ok'], 'vol_c1': v3['c1_vol'],
+                'vol_c2': v3['c2_vol'], 'vol_c3': v3['c3_vol'], 'c1_pct': v3['c1_pct'],
+            })
+        if not force and not v3['ok']:
+            continue
+        vol_txt = f"3mVol ✅ ({v3['note']})" if v3['ok'] else f"3mVol ({v3['note']})"
         lines.append(
-            f"• {sym}: ₹{row.get('ltp', '?')} (+{row.get('perChange', '?')}%) | T:{row.get('turnover', '?')} | {vwap_txt} | {ep_txt}{fil_txt}"
+            f"• {sym}: ₹{row.get('ltp', '?')} (+{row.get('perChange', '?')}%) | T:{row.get('turnover', '?')} | {vwap_txt} | {vol_txt} | {ep_txt}{fil_txt}"
         )
         alerted_now.append(sym)
 
@@ -536,7 +639,13 @@ def poll(session, rows, nse_get, now, chartink_pw_fetcher=None):
             'values': {},
         }
         matches = filings.get(sym.upper(), [])
-        is_sniper, slot, metrics = evaluate_sniper(row, ep, ref_now, force=force) if sym in current else (False, None, {})
+        s_prev = state['summary'].get(sym)
+        prev_ltp = s_prev.get('last_ltp') if s_prev else None
+        next_polls = ((s_prev.get('polls_top20', 0) if s_prev else 0) + (1 if sym in current else 0))
+        is_sniper, slot, metrics = (
+            evaluate_sniper(row, ep, ref_now, force=force, polls_top20=next_polls, prev_ltp=prev_ltp)
+            if sym in current else (False, None, {})
+        )
         category = f'SNIPER_{slot}' if is_sniper else None
 
         ltp_val = row.get('ltp')
@@ -586,6 +695,7 @@ def poll(session, rows, nse_get, now, chartink_pw_fetcher=None):
                 s['min_ltp'] = min(float(s['min_ltp']), ltp_f)
                 if row.get('high_price') is not None:
                     s['day_high'] = max(float(s.get('day_high', ltp_f)), float(row['high_price']))
+                s['prev_ltp'] = s.get('last_ltp', ltp_f)
                 s['last_ltp'] = ltp_f
             if matches and not s.get('filing_dt'):
                 s['filing_dt'] = matches[0].get('an_dt', '')
@@ -621,6 +731,14 @@ def poll(session, rows, nse_get, now, chartink_pw_fetcher=None):
             slot == 'AFTERNOON' and afternoon_sent < MAX_AFTERNOON_ALERTS
         )
         if is_sniper and sym not in already_sent_syms and slot_ok:
+            v3 = check_3m_vol_pattern(sym, day)
+            if sym in state['summary']:
+                state['summary'][sym].update({
+                    'vol3m_ok': v3['ok'], 'vol_c1': v3['c1_vol'],
+                    'vol_c2': v3['c2_vol'], 'vol_c3': v3['c3_vol'], 'c1_pct': v3['c1_pct'],
+                })
+            if not force and not v3['ok']:
+                continue
             vals = ep.get('values') or {}
             f_sc = (vals.get('Fundamental Rating Breakdown') or {}).get('score', '?')
             v_sc = (vals.get('Valuation') or {}).get('score', '?')
@@ -645,6 +763,7 @@ def poll(session, rows, nse_get, now, chartink_pw_fetcher=None):
                 f"VWAP: ₹{metrics['vwap']} (LTP {metrics['dist_vwap_pct']:+}% above VWAP)\n"
                 f"Open/Low: ₹{row['open_price']} / ₹{row['low_price']} (dip {metrics['dip_pct']}%, gap {metrics['gap_pct']:+}%, near high {metrics['near_hi_pct']}%)\n"
                 f"✅ EP Rating: Fund {f_sc}/10 | Val {v_sc}/2 | Prof {p_sc}/2 | Tech {t_sc}/10\n"
+                f"📊 3m Open Vol: {v3['note']} (C1:{v3['c1_vol']} C2:{v3['c2_vol']} C3:{v3['c3_vol']}, C1:{v3['c1_pct']}%)\n"
                 f"{filing_line}\n"
                 f"🎯 Ref levels: Target +5% ₹{t1} / +8% ₹{t2} | SL (-2.5%) ₹{sl}\n"
                 f"{ep.get('url', '')}"
