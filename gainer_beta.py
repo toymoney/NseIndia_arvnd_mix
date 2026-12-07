@@ -23,8 +23,9 @@ CHARTINK_URL = os.getenv(
     'CHARTINK_URL',
     'https://chartink.com/screener/copy-rajesh-intraday-buying-seen-in-the-past-15-minutes-3',
 )
-CHARTINK_START_HM = (9, 25)  # start polling at 09:25 IST
-CHARTINK_END_HM = (9, 45)    # covers 2-5 min free-tier delay through 09:30-09:45 IST
+CHARTINK_FETCH_START = (9, 28)  # capture 9:25 AM Chartink list once (with ~3 min free-tier delay)
+CHARTINK_FETCH_END = (9, 33)    # never re-fetch Chartink after this
+CHARTINK_MATCH_END = (9, 45)    # keep matching NSE Top-20 against the FROZEN 9:25 AM list until 9:45 IST
 
 THRESHOLDS = {
     'Fundamental Rating Breakdown': 6.6, 'Profitability': 1.9,
@@ -373,18 +374,31 @@ def _write_summary_csv(folder, state):
 
 
 def _check_chartink_matches(ref_now, state, current, snapshots, filings, folder, force=False, pw_fetcher=None):
-    """Poll Chartink around 09:25-09:45 IST (handles 2-5 min free delay) and send separate Telegram alert on match."""
+    """Freeze the 9:25 AM Chartink list ONCE (09:28-09:33), then match against live NSE Top-20 until 09:45 IST."""
     hm_now = (ref_now.hour, ref_now.minute)
-    if not force and not (CHARTINK_START_HM <= hm_now <= CHARTINK_END_HM):
+    if not force and not (CHARTINK_FETCH_START <= hm_now <= CHARTINK_MATCH_END):
         return
-    ci_rows = fetch_chartink_stocks(CHARTINK_URL, pw_fetcher=pw_fetcher)
-    if not ci_rows:
-        return
-    ci_syms = {}
-    for x in ci_rows:
-        sym = str(x.get('nsecode') or x.get('symbol') or '').strip().upper()
-        if sym:
-            ci_syms[sym] = x
+
+    # Step 1: Fetch & freeze the 9:25 AM Chartink list ONCE (never re-fetch Chartink after)
+    if not state.get('chartink_925_frozen'):
+        if not force and hm_now > CHARTINK_FETCH_END:
+            return
+        ci_rows = fetch_chartink_stocks(CHARTINK_URL, pw_fetcher=pw_fetcher)
+        if not ci_rows:
+            return
+        frozen = sorted({
+            str(x.get('nsecode') or x.get('symbol') or '').strip().upper()
+            for x in ci_rows
+            if str(x.get('nsecode') or x.get('symbol') or '').strip()
+        })
+        if not frozen:
+            return
+        state['chartink_925_list'] = frozen
+        state['chartink_925_frozen'] = True
+        state['chartink_captured_at'] = ref_now.strftime('%H:%M:%S')
+
+    # Step 2: Match live NSE Top-20 gainers ONLY against the frozen 9:25 AM list until 09:45 IST
+    ci_syms = {s: True for s in state.get('chartink_925_list', [])}
     if not ci_syms:
         return
 
@@ -406,7 +420,7 @@ def _check_chartink_matches(ref_now, state, current, snapshots, filings, folder,
 
     # Filter out large-caps from the alert list if EP metadata confirms Large Cap
     lines = [
-        f"🔍 CHARTINK MATCH FOUND ({ref_now:%d-%b %H:%M:%S} IST)",
+        f"🔍 CHARTINK 9:25 AM MATCH ({ref_now:%d-%b %H:%M:%S} IST)",
         f"Chartink stocks: {len(ci_syms)} | Matched NSE Top-20 Gainers: {len(new_matches)}",
         "",
     ]
