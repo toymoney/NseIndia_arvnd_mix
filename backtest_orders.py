@@ -102,6 +102,21 @@ def fetch_filings() -> pd.DataFrame:
 
 
 # ---------- 2. order value vs market cap ----------
+def share_count(sym: str):
+    """Shares outstanding from Yahoo (NSE's quote API blocks cloud runners)."""
+    try:
+        import yfinance as yf
+        t = yf.Ticker(sym + ".NS")
+        n = None
+        try:
+            n = t.fast_info.get("shares")
+        except Exception:
+            pass
+        if not n:
+            n = (t.get_info() or {}).get("sharesOutstanding")
+        return float(n) if n else None
+    except Exception:
+        return None
 def add_order_size(df: pd.DataFrame) -> pd.DataFrame:
     s = N.nse_session()
     started, vals = time.time(), []
@@ -119,16 +134,12 @@ def add_order_size(df: pd.DataFrame) -> pd.DataFrame:
                     val = max(info["inr_cr"])
         vals.append(val)
         if r.symbol not in shares:
-            try:
-                q = N.nse_get(s, "quote-equity?symbol=" + N.quote(r.symbol))
-                shares[r.symbol] = float(q["securityInfo"]["issuedSize"])
-            except Exception:
-                shares[r.symbol] = None
-            time.sleep(0.4)
+            shares[r.symbol] = share_count(r.symbol)
     df = df.copy()
     df["order_cr"] = vals
     df["shares"] = df.symbol.map(shares)
-    log(f"order value found for {df.order_cr.notna().sum()}/{len(df)} filings")
+    log(f"order value found for {df.order_cr.notna().sum()}/{len(df)} filings; "
+        f"share count for {df.shares.notna().sum()}/{len(df)}")
     return df
 
 
