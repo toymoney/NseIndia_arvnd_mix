@@ -1,0 +1,43 @@
+name: Orders Queue for Kotak bot
+
+on:
+  schedule:
+    - cron: '43 15 * * 1-5'   # ~21:13 IST, after the evening filings
+    - cron: '11 3 * * 1-5'    # ~08:41 IST
+    - cron: '36 3 * * 1-5'    # ~09:06 IST
+  workflow_dispatch:
+
+concurrency:
+  group: orders-queue
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  queue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: |
+          pip install -r requirements.txt pandas numpy
+          playwright install --with-deps chromium
+      - name: Build list
+        env:
+          PYTHONUNBUFFERED: '1'
+        run: python orders_queue.py
+      - name: Publish to orders-queue branch
+        run: |
+          mkdir /tmp/q && cp orders_queue.json /tmp/q/
+          cd /tmp/q
+          git init -q -b orders-queue
+          git config user.name "orders-queue-bot"
+          git config user.email "orders-queue-bot@users.noreply.github.com"
+          git add orders_queue.json
+          git commit -q -m "Order filings $(TZ=Asia/Kolkata date '+%d-%b %H:%M')"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" orders-queue
