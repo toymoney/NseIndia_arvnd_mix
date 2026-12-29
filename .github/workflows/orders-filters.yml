@@ -1,0 +1,40 @@
+name: Order-Win Gap Short Candle Filters
+
+on:
+  workflow_dispatch:
+    inputs:
+      days_back:
+        description: 'Calendar days of NSE order filings to test (Yahoo 5-min data covers ~60)'
+        required: false
+        default: '80'
+
+concurrency:
+  group: orders-filters
+  cancel-in-progress: false
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: |
+          pip install -r requirements.txt yfinance==0.2.65 pandas numpy
+          playwright install --with-deps chromium
+      - name: Run backtest
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DAYS_BACK: ${{ inputs.days_back || '80' }}
+          PYTHONUNBUFFERED: '1'
+        run: python backtest_orders_filters.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: orders-filters-${{ github.run_id }}
+          path: orders_filters/
+          if-no-files-found: ignore
