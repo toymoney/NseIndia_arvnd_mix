@@ -64,10 +64,10 @@ def tg(text, path=None):
 
 
 # ---------- 1. order filings from NSE ----------
-def fetch_filings() -> pd.DataFrame:
+def fetch_filings(days_back: int = DAYS_BACK) -> pd.DataFrame:
     s = N.nse_session()
     end = dt.datetime.now(IST).date()
-    start = end - dt.timedelta(days=DAYS_BACK)
+    start = end - dt.timedelta(days=days_back)
     rows, d = [], start
     while d <= end:
         e = min(d + dt.timedelta(days=6), end)
